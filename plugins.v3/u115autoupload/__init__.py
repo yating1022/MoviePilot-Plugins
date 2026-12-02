@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import queue
 import threading
 import time
@@ -43,6 +44,9 @@ except ImportError:  # pragma: no cover - 宿主未安装 watchdog 时退化为�
 U115_CHUNK = 1024 * 1024
 U115_STORAGE = "u115"
 ONCE_JOB_ID = "U115AutoUpload_Once"
+HOST_PROGRESS_DATA_KEY = "host_progress_state"
+# 持久化的宿主进度跟踪状态最多保留 7 天，避免插件数据无限增长
+HOST_PROGRESS_STATE_TTL_SECONDS = 7 * 24 * 60 * 60
 
 _PluginDBBase = plugin_declarative_base()
 
@@ -77,6 +81,88 @@ def _format_size(size: int) -> str:
             return f"{value:.1f}{unit}"
         value /= 1024
     return f"{value:.1f}TB"
+
+
+def _process_has_open_file(path: Path) -> Optional[bool]:
+    """
+    检查当前进程是否打开着指定文件；无法判断时返回 None。
+
+    115 普通上传在分片循环期间一直持有源文件句柄，因此「本进程没有打开该文件」
+    是「没有上传在读它」的有力证据，可用来快速识别残留的进度快照。
+    仅 Linux 的 /proc 可用；其它平台或读取失败时返回 None 交给时间兜底。
+    """
+    proc_fd = Path("/proc/self/fd")
+    if not proc_fd.is_dir():
+        return None
+    try:
+        target = os.path.realpath(path)
+    except OSError:
+        return None
+    try:
+        entries = list(proc_fd.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        try:
+            link = os.readlink(entry)
+        except OSError:
+            continue
+        try:
+            if os.path.realpath(link) == target:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _track_host_upload(
+    snapshot: Optional[Dict[str, Any]],
+    previous: Optional[Dict[str, Any]],
+    now: float,
+    stale_seconds: float,
+    open_in_process: Optional[bool] = None,
+    closed_grace_seconds: float = 120.0,
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """
+    根据宿主进度快照判断该文件的上传是否仍在推进。
+
+    宿主 `transfer_process()` 只在上传正常结束时调用 `progress.end()`；上传被
+    取消、抛异常或进程重启时快照会一直保持 `enable=True`（缓存 TTL 24 小时）。
+    因此不能只看 `enable` 标志，还要跟踪进度值：长时间没有任何推进就判定为
+    残留快照，允许重新上传。
+
+    :param snapshot: 宿主 ProgressHelper 快照；None 表示没有进度
+    :param previous: 上一次的跟踪状态，含 value/since/stale
+    :param now: 当前墙钟时间（与持久化状态的 since 同一时钟）
+    :param stale_seconds: 进度值多久没有变化就判定为残留
+    :param open_in_process: 本进程是否打开着该文件；None 表示无法判断
+    :param closed_grace_seconds: 确认没有文件句柄时，进度停滞多久即可判定残留
+    :return: (是否仍在推进, 新的跟踪状态；None 表示该清掉跟踪)
+    """
+    if not snapshot or not snapshot.get("enable"):
+        return False, None
+    try:
+        value = float(snapshot.get("value") or 0)
+    except (TypeError, ValueError):
+        value = 0.0
+    if value >= 100:
+        # 进度已到 100% 却没被 end() 关闭，说明上传已结束、快照只是没清理
+        return False, None
+    if previous is None or previous.get("value") != value:
+        # 第一次看到或进度值有变化：认为确实在上传
+        return True, {"value": value, "since": now, "stale": False}
+    if previous.get("stale"):
+        if open_in_process:
+            # 之前判过残留，但现在进程里又有该文件的句柄：新的上传开始了
+            return True, {"value": value, "since": now, "stale": False}
+        return False, previous
+    limit = max(stale_seconds, 0)
+    if open_in_process is False:
+        # 本进程没有该文件的句柄，几乎可以确定上传已中断，不必等满整个窗口
+        limit = min(limit, max(closed_grace_seconds, 0))
+    if now - float(previous.get("since") or now) >= limit:
+        return False, {**previous, "stale": True}
+    return True, previous
 
 
 def _sha1_pair(path: Path, prefix_size: int = 128 * 1024 * 1024) -> Tuple[str, str]:
@@ -398,7 +484,7 @@ class U115AutoUpload(_PluginBase):
 
     plugin_name = "115 目录秒传上传"
     plugin_desc = "实时监控本地目录，新文件先探测 115 秒传，重试 x 次后回退普通上传。"
-    plugin_version = "1.3.1"
+    plugin_version = "1.3.2"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "u115autoupload_"
@@ -432,6 +518,9 @@ class U115AutoUpload(_PluginBase):
     _page = 1
     _page_size = 10
     _progress_log_interval = 60.0
+    # 宿主进度快照超过这个时间没有任何推进，就视为中断上传留下的残留。
+    # 宿主每完成一个分片才更新一次进度，30 分钟足以覆盖慢速大文件。
+    _host_progress_stale_seconds = 1800.0
 
     def __init__(self) -> None:
         """初始化扫描锁、数据库缓存和实时事件队列。"""
@@ -441,6 +530,8 @@ class U115AutoUpload(_PluginBase):
         self._inflight_lock = threading.Lock()
         self._event_lock = threading.Lock()
         self._progress_lock = threading.Lock()
+        self._host_progress_lock = threading.Lock()
+        self._host_progress_state: Dict[str, Dict[str, Any]] = {}
         self._scan_state: Dict[str, Tuple[int, float]] = {}
         self._hash_cache: Dict[str, Dict[str, Any]] = {}
         self._inflight: set[str] = set()
@@ -484,6 +575,7 @@ class U115AutoUpload(_PluginBase):
         self._last_scan = ""
 
         self.__ensure_table()
+        self.__load_host_progress_state()
         if not had_inflight:
             self.__mark_stale_uploads()
 
@@ -1158,6 +1250,8 @@ class U115AutoUpload(_PluginBase):
             self._pending_events.clear()
         with self._inflight_lock:
             self._inflight.clear()
+        with self._host_progress_lock:
+            self._host_progress_state.clear()
         self._stop_event = threading.Event()
         self._event_queue = queue.Queue(maxsize=10000)
         self._last_scan = ""
@@ -1466,6 +1560,11 @@ class U115AutoUpload(_PluginBase):
                 if not was_failed:
                     self.__notify_failure(local_path, str(err))
                 return "failed"
+            finally:
+                # 宿主普通上传被取消或抛异常时不会结束进度，这里统一收尾，
+                # 避免下一次扫描被残留的 enable 快照挡住。
+                self.__forget_host_progress(local_path.as_posix())
+                self.__release_host_progress(local_path)
             self.__end_progress(key, progress_stop, progress_thread)
 
             if not uploaded:
@@ -1684,17 +1783,125 @@ class U115AutoUpload(_PluginBase):
         )
         return snapshot
 
-    @staticmethod
-    def __host_upload_active(local_path: Path) -> bool:
-        """检查宿主进度缓存里是否已有该文件的普通上传在进行。"""
+    def __host_upload_active(self, local_path: Path) -> bool:
+        """
+        检查宿主进度缓存里是否仍有该文件的上传在推进。
+
+        只认「进度值仍在变化」的上传：上传被取消或抛异常时宿主不会关闭进度，
+        快照会残留 24 小时，长时间没有推进就当作残留并放开上传。
+        观察时间用墙钟并持久化，插件重载后继续累计，不会重新等一轮。
+        """
+        key = local_path.as_posix()
         try:
             from app.foundation.crypto import HashUtils
             from app.runtime.progress import ProgressHelper
 
-            snapshot = ProgressHelper(HashUtils.md5(local_path.as_posix())).get()
-            return bool(snapshot and snapshot.get("enable"))
+            snapshot = ProgressHelper(HashUtils.md5(key)).get()
         except Exception:
+            self.__forget_host_progress(key)
             return False
+        state: Optional[Dict[str, Any]] = None
+        with self._host_progress_lock:
+            previous = self._host_progress_state.get(key)
+            open_in_process = (
+                _process_has_open_file(local_path)
+                if snapshot and snapshot.get("enable")
+                else None
+            )
+            active, state = _track_host_upload(
+                snapshot,
+                previous,
+                time.time(),
+                self._host_progress_stale_seconds,
+                open_in_process,
+            )
+            if state is None:
+                self._host_progress_state.pop(key, None)
+            else:
+                self._host_progress_state[key] = state
+            changed = state != previous
+            became_stale = bool(
+                state
+                and state.get("stale")
+                and not (previous or {}).get("stale")
+            )
+            # 只在新增/移除跟踪、或进入残留状态时落盘，避免随进度值频繁写库
+            if changed and (
+                previous is None
+                or state is None
+                or became_stale
+            ):
+                self.__save_host_progress_state()
+        if state is None and snapshot and snapshot.get("enable"):
+            # 进度已 100% 但没被结束：清掉残留显示即可，不阻塞上传
+            self.__release_host_progress(local_path)
+        if became_stale:
+            logger.warn(
+                f"【115自动上传】宿主上传进度已 "
+                f"{self._host_progress_stale_seconds:.0f}s 没有变化，"
+                f"判定为残留快照，继续上传：{local_path}"
+            )
+            self.__release_host_progress(local_path)
+        return active
+
+    def __forget_host_progress(self, key: str) -> None:
+        """清掉某个文件的宿主进度跟踪状态。"""
+        with self._host_progress_lock:
+            if self._host_progress_state.pop(key, None) is not None:
+                self.__save_host_progress_state()
+
+    def __save_host_progress_state(self) -> None:
+        """把宿主进度跟踪状态写入插件数据（调用方需持有跟踪锁）。"""
+        try:
+            self.save_data(
+                HOST_PROGRESS_DATA_KEY,
+                {key: dict(state) for key, state in self._host_progress_state.items()},
+            )
+        except Exception:
+            logger.debug("【115自动上传】保存宿主进度跟踪状态失败", exc_info=True)
+
+    def __load_host_progress_state(self) -> None:
+        """从插件数据恢复宿主进度跟踪状态，避免重载后重新计时。"""
+        try:
+            stored = self.get_data(HOST_PROGRESS_DATA_KEY)
+        except Exception:
+            logger.debug("【115自动上传】读取宿主进度跟踪状态失败", exc_info=True)
+            return
+        if not isinstance(stored, dict):
+            return
+        now = time.time()
+        restored: Dict[str, Dict[str, Any]] = {}
+        for key, state in stored.items():
+            if not isinstance(state, dict) or not isinstance(key, str):
+                continue
+            try:
+                value = float(state.get("value") or 0)
+                since = float(state.get("since") or now)
+            except (TypeError, ValueError):
+                continue
+            if since < now - HOST_PROGRESS_STATE_TTL_SECONDS:
+                continue
+            restored[key] = {
+                "value": value,
+                "since": since,
+                "stale": bool(state.get("stale")),
+            }
+        with self._host_progress_lock:
+            self._host_progress_state = restored
+
+    @staticmethod
+    def __release_host_progress(local_path: Path) -> None:
+        """结束宿主进度缓存里残留的 enable 状态，避免宿主页面一直显示假进度。"""
+        try:
+            from app.foundation.crypto import HashUtils
+            from app.runtime.progress import ProgressHelper
+
+            helper = ProgressHelper(HashUtils.md5(local_path.as_posix()))
+            snapshot = helper.get()
+            if snapshot and snapshot.get("enable"):
+                helper.end(text="", value=None)
+        except Exception:
+            logger.debug("【115自动上传】清理宿主上传进度失败", exc_info=True)
 
     def __touch_upload_record(self, local_path: str) -> None:
         """更新上传中记录的心跳时间，避免插件重载时被误判为中断。"""
