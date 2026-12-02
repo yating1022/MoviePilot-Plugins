@@ -44,6 +44,13 @@ class _StubEventType:
     PluginTriggered = "plugin.triggered"
 
 
+class _StubMessageType:
+    """宿主 MessageType 的最小替身。"""
+
+    Organize = "整理入库"
+    Plugin = "插件"
+
+
 class _StubEventManager:
     """宿主 eventmanager 的最小替身。"""
 
@@ -93,6 +100,11 @@ class _StubPluginBase:
     def __init__(self) -> None:
         self._databases: Dict[str, _Database] = {}
         self._data: Dict[str, Any] = {}
+        self.messages: List[Dict[str, Any]] = []
+
+    def post_message(self, **kwargs: Any) -> None:
+        """记录发送的通知。"""
+        self.messages.append(kwargs)
 
     def get_config(self, plugin_id: Optional[str] = None) -> Any:
         """返回预设配置。"""
@@ -139,6 +151,7 @@ def _install_stubs(config_path: Path) -> None:
     logging_module = types.ModuleType("app.sdk.logging")
     plugin_module = types.ModuleType("app.sdk.plugin")
     schema_types.EventType = _StubEventType
+    schema_types.MessageType = _StubMessageType
     config.settings = SimpleNamespace(CONFIG_PATH=config_path)
     database.plugin_declarative_base = _declarative_base
     events.Event = object
@@ -534,3 +547,60 @@ def test_merge_jobs_prefers_full_and_diff() -> None:
     ])
     assert merged["kind"] == "event"
     assert merged["payload"]["added"] == [{"file_id": "1"}]
+
+
+def test_notify_sends_media_card_per_season(
+    tmp_path: Path, plugin_module: Any, monkeypatch: Any
+) -> None:
+    """开启通知后，按剧集+季度发送媒体卡片。"""
+    monkeypatch.setattr(
+        plugin_module,
+        "collect_notifications",
+        lambda additions: [
+            plugin_module.strm_notify.build_notification(
+                plugin_module.strm_notify.group_additions(additions)[0]
+            )
+        ],
+    )
+    instance = _new_plugin(plugin_module, tmp_path / "out", notify=True)
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        {"file_id": "d1", "name": "Show (2023)", "path": "/媒体库/Show (2023)/", "is_dir": True},
+        {"file_id": "d2", "name": "Season 3", "path": "/媒体库/Show (2023)/Season 3/", "is_dir": True},
+        _video("f1", "/媒体库/Show (2023)/Season 3/Show.S03E01.mkv"),
+        _video("f2", "/媒体库/Show (2023)/Season 3/Show.S03E02.mkv"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    assert len(instance.messages) == 1
+    message = instance.messages[0]
+    assert message["mtype"] == "整理入库"
+    assert "已生成 STRM" in message["title"]
+    assert "第 3 季" in message["title"]
+    assert "共 2 个文件" in message["text"]
+
+
+def test_notify_disabled_by_default(tmp_path: Path, plugin_module: Any) -> None:
+    """默认关闭通知：生成 STRM 时不发消息。"""
+    instance = _new_plugin(plugin_module, tmp_path / "out")
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _video("f1", "/A/a.mkv"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    assert instance.messages == []
+
+
+def test_notify_skips_when_nothing_added(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """没有新增文件时即使开启通知也不发送。"""
+    instance = _new_plugin(plugin_module, tmp_path / "out", notify=True)
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _video("f1", "/A/a.mkv"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    instance.messages.clear()
+    # 第二次全量：文件内容一致，没有新增
+    _run(instance, {"kind": "full"}, plugin_module)
+    assert instance.messages == []

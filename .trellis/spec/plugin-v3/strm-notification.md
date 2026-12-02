@@ -1,0 +1,101 @@
+# Scenario: STRM 生成通知
+
+## 1. Scope / Trigger
+
+适用于 `plugins.v3/gdrivestrm` 在新增 `.strm` 后向宿主发送通知：
+
+- 新增/修改 `strm_notify.py`、`GDriveStrm._notify_additions`；
+- 出现「生成了 STRM 却没有通知」；
+- 通知渠道刷屏、或想调整消息卡片文案。
+
+## 2. Signatures
+
+```python
+# plugins.v3/gdrivestrm/strm_notify.py
+MAX_NOTIFY_GROUPS = 10
+MAX_EPISODES_PER_MESSAGE = 12
+
+StrmAddition(rel_path: str, source_path: str, size: int = 0)
+StrmGroup(series_dir: str, season_label: str, additions: list[StrmAddition])
+StrmMediaInfo(title="", year="", image="", media_type="")
+StrmNotification(title: str, text: str, image: str = "")
+
+group_additions(additions: Iterable[StrmAddition]) -> List[StrmGroup]
+episode_labels(paths: Iterable[str]) -> List[str]
+build_notification(group, media=None, *, file_count=None) -> StrmNotification
+load_transfer_media(paths: Iterable[str]) -> Dict[str, StrmMediaInfo]
+collect_notifications(additions, *, media_loader=None, max_groups=10)
+    -> List[StrmNotification]
+
+# plugins.v3/gdrivestrm/__init__.py
+GDriveStrm._notify_additions(outcome: SyncOutcome) -> None
+```
+
+## 3. Contracts
+
+- 只在**新增**（`SyncOutcome.added`）时通知；更新与删除不通知，避免对账时刷屏。
+- 分组键是「剧集目录 + 季度目录」：路径形如
+  `.../某剧 (2023)/Season 3/E01.mkv` 时，剧集目录是 `Season 3` 的父目录，
+  季度标签是该目录名；没有季度目录时季度标签为空串，按所在目录分组。
+- 消息类型必须是 `MessageType.Organize`，这样渠道会按媒体卡片渲染；
+  `ctype` 不要设置，避免宿主用 `organizeSuccess` 模板覆盖我们拼好的标题正文。
+- 海报与标题按目标路径查宿主整理历史（`transferhistory.dest`），
+  `title / year / image / type` 直接取记录字段；查不到时退回目录名，通知仍然发出。
+- 单次同步最多发 `MAX_NOTIFY_GROUPS(10)` 条分组卡片；
+  超出的分组合并成一条 `已批量生成 STRM` 汇总。
+- 单条卡片最多列 `MAX_EPISODES_PER_MESSAGE(12)` 个集数，超出追加 `等 N 个`。
+- 集数优先解析 `SxxExx`，其次 `第N集`、`EPN`；都无法识别时按 `第N个文件` 编号。
+- 开关 `notify` 默认关闭；关闭时不构建任何通知。
+- 通知失败只写日志，**不得**让同步失败或回滚元数据。
+- `load_transfer_media` 的宿主导入失败必须返回空表，不许抛错。
+
+## 4. Validation & Error Matrix
+
+| 条件 | 行为 |
+| --- | --- |
+| `notify=false` | 直接返回，不发消息 |
+| 本次没有新增 | 直接返回，不发消息 |
+| 整理历史查不到该路径 | 用目录名做标题，海报为空，照常发送 |
+| 整理历史接口导入失败/抛错 | 整体降级为「无媒体信息」，照常发送 |
+| 分组数 > 10 | 前 10 组各发一条，剩余合并成汇总 |
+| 单组集数 > 12 | 展示前 12 个并追加 `等 N 个` |
+| `post_message` 抛异常 | 记日志并继续发送其余卡片，同步状态不受影响 |
+
+## 5. Good / Base / Bad Cases
+
+- Good：一次同步新增某剧 `Season 3` 的 12 集 →
+  一条卡片，标题 `某剧 (2023) 第 3 季 已生成 STRM`，带海报。
+- Base：新增 3 部电影（无季度目录）→ 组内按目录分组，季度部分省略。
+- Bad：逐个文件发一条消息 → 一次全量同步可能发出上千条，必须分组。
+
+## 6. Tests Required
+
+- `tests/v3/gdrivestrm/test_strm_notify.py`
+  - 季度分组、无季度目录分组、集数解析与兜底编号；
+  - 有/无媒体信息时的标题与海报；集数截断；
+  - loader 注入、loader 抛错降级、超过上限的汇总、空输入。
+- `tests/v3/gdrivestrm/test_gdrivestrm_runtime.py`
+  - `notify=true` 时按季发一条、`notify` 默认关闭；
+  - 没有新增时不发。
+
+## 7. Wrong vs Correct
+
+#### Wrong
+
+```python
+for item in outcome.added:
+    self.post_message(mtype=MessageType.Organize, title=item.rel_path)
+```
+
+#### Correct
+
+```python
+messages = collect_notifications(additions)   # 按剧集+季度聚合、有上限
+for message in messages:
+    self.post_message(
+        mtype=MessageType.Organize,
+        title=message.title,
+        text=message.text,
+        image=message.image or None,
+    )
+```

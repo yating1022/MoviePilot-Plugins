@@ -19,7 +19,7 @@ from sqlalchemy import BigInteger, DateTime, Float, Integer, String, Text, delet
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.schemas.types import EventType
+from app.schemas.types import EventType, MessageType
 from app.sdk.database import plugin_declarative_base
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
@@ -40,6 +40,7 @@ from .strm_mapper import (
     parse_extensions,
 )
 from .strm_syncer import StrmRecordData, StrmSyncer, SyncOutcome
+from .strm_notify import StrmAddition, collect_notifications
 from .tree_source import TreeSourceError, probe, read_root_path, read_snapshot
 
 DEFAULT_TREE_PLUGIN = "GDriveTree"
@@ -155,7 +156,7 @@ class GDriveStrm(_PluginBase):
         "读取 Google Drive 目录树，把视频文件映射为本地 STRM；"
         "支持目录树事件增量、定时同步与全量同步。"
     )
-    plugin_version = "1.0.2"
+    plugin_version = "1.1.0"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "gdrivestrm_"
@@ -175,6 +176,7 @@ class GDriveStrm(_PluginBase):
         self._url_template = DEFAULT_URL_TEMPLATE
         self._event_watch = True
         self._cleanup = True
+        self._notify = False
         self._auto_sync = False
         self._sync_interval_minutes = DEFAULT_SYNC_INTERVAL_MINUTES
         self._page_size = DEFAULT_PAGE_SIZE
@@ -201,6 +203,7 @@ class GDriveStrm(_PluginBase):
         self._url_template = cfg["url_template"]
         self._event_watch = bool(cfg["event_watch"])
         self._cleanup = bool(cfg["cleanup"])
+        self._notify = bool(cfg["notify"])
         self._auto_sync = bool(cfg["auto_sync"])
         self._sync_interval_minutes = cfg["sync_interval_minutes"]
         self._page_size = cfg["page_size"]
@@ -278,6 +281,7 @@ class GDriveStrm(_PluginBase):
             ).strip() or DEFAULT_URL_TEMPLATE,
             "event_watch": bool(cfg.get("event_watch", True)),
             "cleanup": bool(cfg.get("cleanup", True)),
+            "notify": bool(cfg.get("notify")),
             "auto_sync": bool(cfg.get("auto_sync")),
             "sync_interval_minutes": _clamp_int(
                 cfg.get("sync_interval_minutes"),
@@ -335,6 +339,17 @@ class GDriveStrm(_PluginBase):
                                 "content": [{
                                     "component": "VSwitch",
                                     "props": {"model": "cleanup", "label": "清理失效 STRM"},
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [{
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "notify",
+                                        "label": "生成 STRM 时发送通知",
+                                    },
                                 }],
                             },
                         ],
@@ -501,6 +516,7 @@ class GDriveStrm(_PluginBase):
             "url_template": DEFAULT_URL_TEMPLATE,
             "event_watch": True,
             "cleanup": True,
+            "notify": False,
             "auto_sync": False,
             "sync_interval_minutes": DEFAULT_SYNC_INTERVAL_MINUTES,
             "page_size": DEFAULT_PAGE_SIZE,
@@ -872,6 +888,46 @@ class GDriveStrm(_PluginBase):
             f"删除 {len(outcome.removed)}，跳过 {outcome.skipped}，"
             f"错误 {len(outcome.errors)}，耗时 {duration:.1f}s"
         )
+        self._notify_additions(outcome)
+
+    def _notify_additions(self, outcome: SyncOutcome) -> None:
+        """新增 STRM 后按剧集发送媒体卡片通知。"""
+        if not self._notify or not outcome.added:
+            return
+        try:
+            additions = [
+                StrmAddition(
+                    rel_path=item.rel_path,
+                    source_path=item.source_path,
+                    size=int(item.size or 0),
+                )
+                for item in outcome.added
+            ]
+            messages = collect_notifications(additions)
+        except Exception:
+            logger.exception("【GDriveStrm】构建 STRM 通知失败")
+            return
+        if not messages:
+            return
+        sent = 0
+        for message in messages:
+            try:
+                self.post_message(
+                    mtype=MessageType.Organize,
+                    title=message.title,
+                    text=message.text,
+                    image=message.image or None,
+                )
+                sent += 1
+            except Exception:
+                logger.exception(
+                    f"【GDriveStrm】发送 STRM 通知失败：{message.title}"
+                )
+        if sent:
+            logger.info(
+                f"【GDriveStrm】已发送 {sent} 条 STRM 生成通知"
+                f"（新增 {len(outcome.added)} 个文件）"
+            )
 
     @staticmethod
     def _log_outcome(outcome: SyncOutcome) -> None:
