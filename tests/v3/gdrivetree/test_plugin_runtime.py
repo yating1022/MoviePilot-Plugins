@@ -1171,3 +1171,96 @@ def test_archive_upsert_publishes_event(plugin_module: Any) -> None:
     data = events[0][1]["data"]
     assert data["kind"] == "archive"
     assert [item["file_id"] for item in data["added"]] == ["f9"]
+
+
+def test_archive_event_keeps_parent_dirs_when_file_missing(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """云端只有上层目录、没有目标文件时，目录照样入树，记录标失败。"""
+    instance = _new_plugin(plugin_module)
+    seed = [
+        {"id": "root", "name": "Root", "mimeType": FOLDER, "parents": []},
+        {"id": "tv", "name": "电视剧", "mimeType": FOLDER, "parents": ["root"]},
+        {"id": "show", "name": "Show", "mimeType": FOLDER, "parents": ["tv"]},
+    ]
+    _save_files(plugin_module, instance, seed)
+    _FakeArchiveClient.files = {
+        "root": {"id": "root", "name": "Root", "mimeType": FOLDER, "parents": []},
+        "tv": {"id": "tv", "name": "电视剧", "mimeType": FOLDER, "parents": ["root"]},
+        "show": {"id": "show", "name": "Show", "mimeType": FOLDER, "parents": ["tv"]},
+        "s4": {"id": "s4", "name": "Season 4", "mimeType": FOLDER, "parents": ["show"]},
+        # 注意：Season 4 下没有任何文件
+    }
+    _FakeArchiveClient.root_info = plugin_module.RootInfo(
+        file_id="root", name="Root", drive_id="", corpora="allDrives"
+    )
+    monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeArchiveClient)
+    instance._handle_event_target("", "/电视剧/Show/Season 4/E07.mkv", 51)
+    with instance._session() as session:
+        rows = {
+            row.file_id: row
+            for row in session.scalars(select(plugin_module.TreeNode))
+        }
+        link = session.scalar(
+            select(plugin_module.ArchiveLink).where(
+                plugin_module.ArchiveLink.history_id == 51
+            )
+        )
+    # 真实存在的季度目录必须入树
+    assert rows["s4"].path == "/电视剧/Show/Season 4/"
+    assert rows["s4"].parent_file_id == "show"
+    # 文件不存在：记录失败并说明原因
+    assert link is not None
+    assert link.status == "failed"
+    assert "目标文件不在云端" in link.error
+
+
+def test_archive_scan_reports_missing_file_with_existing_dirs(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """轮询模式下同样保留已存在的季度目录，并把记录标为失败。"""
+    instance = _new_plugin(plugin_module)
+    _save_files(
+        plugin_module,
+        instance,
+        [
+            {"id": "root", "name": "Root", "mimeType": FOLDER, "parents": []},
+            {"id": "tv", "name": "电视剧", "mimeType": FOLDER, "parents": ["root"]},
+            {"id": "show", "name": "Show", "mimeType": FOLDER, "parents": ["tv"]},
+        ],
+    )
+    _FakeArchiveClient.files = {
+        "root": {"id": "root", "name": "Root", "mimeType": FOLDER, "parents": []},
+        "tv": {"id": "tv", "name": "电视剧", "mimeType": FOLDER, "parents": ["root"]},
+        "show": {"id": "show", "name": "Show", "mimeType": FOLDER, "parents": ["tv"]},
+        "s5": {"id": "s5", "name": "Season 5", "mimeType": FOLDER, "parents": ["show"]},
+    }
+    _FakeArchiveClient.root_info = plugin_module.RootInfo(
+        file_id="root", name="Root", drive_id="", corpora="allDrives"
+    )
+    _FakeArchiveSource.records = [
+        plugin_module.ArchiveRecord(
+            history_id=52,
+            dest="/电视剧/Show/Season 5/E01.mkv",
+            dest_storage="gdrive",
+            dest_fileitem={"path": "/电视剧/Show/Season 5/E01.mkv", "type": "file"},
+            files=[],
+        )
+    ]
+    monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeArchiveClient)
+    monkeypatch.setattr(plugin_module, "ArchiveSource", _FakeArchiveSource)
+    result = instance.scan_archive()
+    assert result["failed"] == 1
+    assert result["processed"] == 0
+    with instance._session() as session:
+        row = session.scalar(
+            select(plugin_module.TreeNode).where(plugin_module.TreeNode.file_id == "s5")
+        )
+        link = session.scalar(
+            select(plugin_module.ArchiveLink).where(
+                plugin_module.ArchiveLink.history_id == 52
+            )
+        )
+    assert row is not None and row.path == "/电视剧/Show/Season 5/"
+    assert link.status == "failed"
+    assert link.node_count == 1

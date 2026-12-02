@@ -26,7 +26,12 @@ from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
 from .archive_source import ArchiveRecord, ArchiveSource
-from .errors import GDriveTreeAuthError, GDriveTreeCancelled, GDriveTreeError
+from .errors import (
+    GDriveTreeAuthError,
+    GDriveTreeCancelled,
+    GDriveTreeError,
+    GDriveTreePartialError,
+)
 from .gdrive_tree_client import FILE_FIELDS, GDriveTreeClient, RootInfo
 from .name_match import candidate_names, match_child
 from .tree_builder import (
@@ -239,7 +244,7 @@ class GDriveTree(_PluginBase):
         "复用 Google Drive 存储插件的授权配置，一次性拉取文件元数据并在本地建树，"
         "把指定根目录的目录树持久化到插件自有数据库，支持手动和定时刷新。"
     )
-    plugin_version = "1.2.6"
+    plugin_version = "1.2.7"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "gdrivetree_"
@@ -877,6 +882,15 @@ class GDriveTree(_PluginBase):
             logger.info(
                 f"【GDriveTree】归档事件已入树：{path or file_id}，节点={len(nodes)}"
             )
+        except GDriveTreePartialError as err:
+            self._upsert_nodes(err.nodes)
+            logger.warning(
+                f"【GDriveTree】归档事件未完成：{path or file_id} - {err}"
+                f"（已补建 {len(err.nodes)} 个上层目录）"
+            )
+            self._link_update(
+                history_id, path, storage, file_id, "failed", len(err.nodes), str(err)
+            )
         except Exception as err:
             logger.warning(f"【GDriveTree】归档事件处理失败：{path or file_id} - {err}")
             self._link_update(history_id, path, storage, file_id, "failed", 0, str(err))
@@ -958,6 +972,24 @@ class GDriveTree(_PluginBase):
                         "",
                     )
                     result["processed"] += 1
+                except GDriveTreePartialError as err:
+                    # 目标文件确实不在云端（常见于宿主伪造成交的整理记录）：
+                    # 已确认存在的上层目录照样入树，记录仍标失败便于排查。
+                    result["failed"] += 1
+                    self._upsert_nodes(err.nodes)
+                    logger.warning(
+                        f"【GDriveTree】归档记录 {record.history_id} 入树未完成：{err}"
+                        f"（已补建 {len(err.nodes)} 个上层目录）"
+                    )
+                    self._link_update(
+                        record.history_id,
+                        record.dest,
+                        record.dest_storage,
+                        ArchiveSource.target_file_id(record),
+                        "failed",
+                        len(err.nodes),
+                        str(err),
+                    )
                 except Exception as err:
                     result["failed"] += 1
                     logger.warning(
@@ -1056,9 +1088,16 @@ class GDriveTree(_PluginBase):
         target_paths = self._archive_target_paths(record)
         merged: Dict[str, TreeNodeData] = {}
         resolved = False
+        partial_nodes: List[TreeNodeData] = []
         for path in target_paths:
             try:
                 nodes = self._ensure_nodes_for_path(client, path)
+            except GDriveTreePartialError as err:
+                # 上层目录真实存在，只是目标文件不在云端：先补目录，再记失败
+                errors.append(f"按路径 {path} 解析失败：{err}")
+                for node in err.nodes:
+                    partial_nodes.append(node)
+                continue
             except GDriveTreeError as err:
                 errors.append(f"按路径 {path} 解析失败：{err}")
                 continue
@@ -1066,9 +1105,10 @@ class GDriveTree(_PluginBase):
             for node in nodes:
                 merged[node.file_id] = node
         if not resolved:
-            raise GDriveTreeError(
-                "；".join(errors[:4]) or "归档记录缺少目标文件信息"
-            )
+            message = "；".join(errors[:4]) or "归档记录缺少目标文件信息"
+            if partial_nodes:
+                raise GDriveTreePartialError(message, partial_nodes)
+            raise GDriveTreeError(message)
         return sorted(merged.values(), key=lambda node: (node.depth, node.path))
 
     @staticmethod
@@ -1185,6 +1225,7 @@ class GDriveTree(_PluginBase):
     ) -> List[TreeNodeData]:
         """优先按文件 ID 解析；失败后按目录树中的父路径定位目标。"""
         errors: List[str] = []
+        partial_nodes: List[TreeNodeData] = []
         if file_id:
             try:
                 return self._nodes_for_target(
@@ -1195,9 +1236,15 @@ class GDriveTree(_PluginBase):
         if path:
             try:
                 return self._ensure_nodes_for_path(client, path)
+            except GDriveTreePartialError as err:
+                errors.append(f"按路径 {path} 解析失败：{err}")
+                partial_nodes.extend(err.nodes)
             except GDriveTreeError as err:
                 errors.append(f"按路径 {path} 解析失败：{err}")
-        raise GDriveTreeError("；".join(errors) or "缺少目标文件信息")
+        message = "；".join(errors) or "缺少目标文件信息"
+        if partial_nodes:
+            raise GDriveTreePartialError(message, partial_nodes)
+        raise GDriveTreeError(message)
 
     def _ensure_nodes_for_path(
         self, client: GDriveTreeClient, path: str
@@ -1208,6 +1255,10 @@ class GDriveTree(_PluginBase):
         从树根节点开始：路径段已存在于树中则直接下钻；缺失时用父节点的
         Drive ID 查询子项并新建。快捷方式目录使用其目标目录 ID 查询，
         因此真实父链不在树根下也能入树；遇到已存在节点即停止补建。
+
+        最后一段是文件且云端没有时，已确认存在的上层目录仍会返回：
+        整理记录里的「成功」可能只是宿主伪造的元数据（上传失败但历史仍写成功），
+        此时把真实存在的目录补进树里，避免整个季度目录长期缺失。
         """
         text = str(path or "").strip()
         if not text:
@@ -1238,9 +1289,17 @@ class GDriveTree(_PluginBase):
                 continue
             child, detail = self._find_child_meta(client, anchor, segment)
             if child is None:
-                raise GDriveTreeError(
-                    f"云端未找到路径段：{anchor.path}{segment}{detail}"
-                )
+                message = f"云端未找到路径段：{anchor.path}{segment}{detail}"
+                if nodes and is_last:
+                    # 上层目录已确认存在，只是目标文件不在云端：
+                    # 整理记录里的「成功」可能来自宿主伪造的元数据，
+                    # 把真实存在的目录补进树，文件缺失照实记为失败。
+                    raise GDriveTreePartialError(
+                        f"目标文件不在云端（可能是整理时上传未真正完成）："
+                        f"{anchor.path}{segment}{detail}",
+                        nodes,
+                    )
+                raise GDriveTreeError(message)
             node = self._node_from_child_meta(anchor, child, segment)
             if not is_last and not node.is_dir:
                 raise GDriveTreeError(f"路径段不是目录：{node.path}")

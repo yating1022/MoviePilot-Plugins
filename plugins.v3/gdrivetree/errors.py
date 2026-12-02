@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 
 class GDriveTreeError(Exception):
     """目录树抓取/建树的通用错误。"""
@@ -30,3 +32,19 @@ class GDriveTreeCancelled(GDriveTreeError):
 
 class GDriveTreeBuildError(GDriveTreeError):
     """文件元数据无法构建为合法的目录树。"""
+
+
+class GDriveTreePartialError(GDriveTreeError):
+    """解析未完成，但已确认存在的上层节点仍然可以入树。"""
+
+    def __init__(
+        self, message: str = "", nodes: Optional[list] = None
+    ) -> None:
+        """
+        保存错误信息与已解析出的部分节点。
+
+        :param message: 可读错误
+        :param nodes: 已确认存在于云端的上层节点（目录），可为空
+        """
+        super().__init__(message)
+        self.nodes = list(nodes or [])

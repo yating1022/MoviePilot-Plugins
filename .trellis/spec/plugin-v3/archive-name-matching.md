@@ -27,6 +27,10 @@ candidate_names(candidates: Sequence[Any], limit: int = 5) -> Tuple[str, ...]
 
 # plugins.v3/gdrivetree/__init__.py
 _find_child_meta(client, anchor, name) -> Tuple[Optional[Dict[str, Any]], str]
+_ensure_nodes_for_path(client, path) -> List[TreeNodeData]
+
+# plugins.v3/gdrivetree/errors.py
+GDriveTreePartialError(message: str = "", nodes: Optional[list] = None)
 ```
 
 ### 3. Contracts
@@ -42,6 +46,11 @@ _find_child_meta(client, anchor, name) -> Tuple[Optional[Dict[str, Any]], str]
 - 写入 `tree_node.name` 的值始终来自云端元数据 `meta["name"]`，不是归档路径。
 - 精确命中时不调用 `list_children`（零额外请求）。
 - `GDriveTreeCancelled` 必须直接上抛，不能被降级为「未找到」。
+- `_ensure_nodes_for_path` 逐段解析；**最后一段缺失且前面已有成功解析的目录**时，
+  抛 `GDriveTreePartialError(nodes=<已确认目录>)` 而不是普通错误：
+  整理历史可能记录了「入库成功」但云端实际没有该文件（宿主伪造目标元数据），
+  此时真实存在的上层目录仍需入树，否则整个季度目录会长期缺失。
+  调用方捕获后先 `_upsert_nodes(err.nodes)`，再把该归档记录标为 `failed` 并写入原因。
 
 ### 4. Validation & Error Matrix
 
@@ -52,6 +61,8 @@ _find_child_meta(client, anchor, name) -> Tuple[Optional[Dict[str, Any]], str]
 | 同层多候选 | 抛错 `云端未找到路径段…；名称匹配存在歧义，候选：a、b` |
 | 未命中但有其它子项 | 抛错并附最多 5 个候选名 |
 | 未命中且目录为空 | 抛错，不附候选 |
+| 中间目录缺失（前面无已解析节点） | 抛 `GDriveTreeError`，整条记录失败 |
+| 仅最后一段文件缺失（上层目录已解析） | 抛 `GDriveTreePartialError`，补建上层目录，记录标 `failed`，`node_count` 为补建数 |
 | `list_children` 失败 | 抛错并附 `（列举子项失败：...）` |
 | 列举超过 `max_pages` 页 | 抛错 `子项超过 N 页，已中止列举` |
 | 取消信号 | `GDriveTreeCancelled` 上抛，归档记录保持原状态 |
@@ -76,7 +87,12 @@ _find_child_meta(client, anchor, name) -> Tuple[Optional[Dict[str, Any]], str]
 - `tests/v3/gdrivetree/test_plugin_runtime.py`
   - 全角/空格差异能入树且名字为云端名；
   - 精确命中时 `list_children` 调用次数为 0；
-  - 歧义与无候选时 `ArchiveLink.error` 含候选名。
+  - 歧义与无候选时 `ArchiveLink.error` 含候选名；
+  - `test_archive_event_keeps_parent_dirs_when_file_missing`：
+    云端只有上层目录时，季度目录入树、`ArchiveLink.status == "failed"`、
+    `error` 含「目标文件不在云端」；
+  - `test_archive_scan_reports_missing_file_with_existing_dirs`：
+    轮询路径同样补建目录，`ArchiveLink.node_count` 为补建数。
 
 ### 7. Wrong vs Correct
 
@@ -102,4 +118,26 @@ if child is None:
 match = match_child(candidates, name)
 if match.item is None:
     return None, "；名称匹配存在歧义，候选：" + "、".join(match.ambiguous[:5])
+```
+
+```python
+# 最后一段文件缺失但上层目录已解析：不能直接丢错，也不能当成功
+child, detail = self._find_child_meta(client, anchor, segment)
+if child is None:
+    if nodes and is_last:
+        raise GDriveTreePartialError(
+            f"目标文件不在云端（可能是整理时上传未真正完成）："
+            f"{anchor.path}{segment}{detail}",
+            nodes,
+        )
+    raise GDriveTreeError(f"云端未找到路径段：{anchor.path}{segment}{detail}")
+```
+
+```python
+# 调用方：先补建真实存在的目录，再如实记录失败
+try:
+    nodes = self._nodes_for_archive_record(client, root, source, record)
+except GDriveTreePartialError as err:
+    self._upsert_nodes(err.nodes)
+    self._link_update(..., "failed", len(err.nodes), str(err))
 ```
