@@ -276,63 +276,88 @@ def test_track_host_upload_stale_stays_stale(plugin_module: Any) -> None:
 
 
 def test_track_host_upload_closed_grace(plugin_module: Any) -> None:
-    """确认本进程没有文件句柄时，进度停顿只需很短的宽限期。"""
+    """进度值不变超过窗口后判定残留（句柄不可用时的兜底路径）。"""
     _, state = plugin_module._track_host_upload(
-        _snapshot(42), None, 100.0, 900.0, open_in_process=False
+        _snapshot(42), None, 100.0, 900.0
     )
     active, state = plugin_module._track_host_upload(
-        _snapshot(42), state, 700.0, 900.0, open_in_process=False
+        _snapshot(42), state, 700.0, 900.0
+    )
+    assert active is True
+    active, state = plugin_module._track_host_upload(
+        _snapshot(42), state, 1000.0, 900.0
     )
     assert active is False
     assert state["stale"] is True
 
 
-def test_track_host_upload_stale_then_new_upload(plugin_module: Any) -> None:
-    """判定残留后，如果文件又被打开，说明有新的上传在跑。"""
-    _, state = plugin_module._track_host_upload(
-        _snapshot(42), None, 100.0, 900.0, open_in_process=False
-    )
-    _, state = plugin_module._track_host_upload(
-        _snapshot(42), state, 700.0, 900.0, open_in_process=False
-    )
-    assert state["stale"] is True
-    active, state = plugin_module._track_host_upload(
-        _snapshot(42), state, 800.0, 900.0, open_in_process=True
-    )
-    assert active is True
-    assert state["stale"] is False
-
-
-def test_track_host_upload_open_file_keeps_waiting(plugin_module: Any) -> None:
-    """本进程仍打开着文件时按长窗口等待，不提前放行。"""
-    _, state = plugin_module._track_host_upload(
-        _snapshot(42), None, 100.0, 900.0, open_in_process=True
-    )
-    active, _ = plugin_module._track_host_upload(
-        _snapshot(42), state, 700.0, 900.0, open_in_process=True
-    )
-    assert active is True
-
-
 def test_host_upload_active_releases_stale_snapshot(
-    plugin_module: Any, fresh_progress: Any
+    plugin_module: Any, fresh_progress: Any, monkeypatch: Any
 ) -> None:
     """识别到残留快照后主动结束宿主进度，后续扫描可以正常上传。"""
+    monkeypatch.setattr(plugin_module, "_process_has_open_file", lambda _p: False)
     instance = plugin_module.U115AutoUpload()
     path = Path("/tmp/u115-stale-test.mkv")
     key = module_md5(plugin_module, path.as_posix())
     fresh_progress._snapshots[key] = _snapshot(42)
 
-    assert instance._U115AutoUpload__host_upload_active(path) is True
-    # 快照没有推进：把观察起点提前到窗口之外
-    instance._host_progress_state[path.as_posix()]["since"] -= 10000
+    # 第一次检查就应判定残留，不能要求先观察一轮
     assert instance._U115AutoUpload__host_upload_active(path) is False
     assert key in fresh_progress.end_calls
     assert fresh_progress._snapshots[key]["enable"] is False
 
 
-def test_host_progress_state_persists(plugin_module: Any, fresh_progress: Any) -> None:
+def test_process_has_open_file_detects_handles(
+    plugin_module: Any, tmp_path: Path
+) -> None:
+    """能区分本进程是否打开着给定文件；/proc 不可用时返回 None。"""
+    target = tmp_path / "handled.mkv"
+    target.write_bytes(b"x")
+    with open(target, "rb") as handle:
+        assert handle.read(1)
+        result = plugin_module._process_has_open_file(target)
+        if result is None:
+            return  # 平台没有 /proc，跳过该断言
+        assert result is True
+    result = plugin_module._process_has_open_file(target)
+    assert result is not None and result is False
+
+
+def test_host_upload_active_keeps_live_upload(
+    plugin_module: Any, fresh_progress: Any, monkeypatch: Any
+) -> None:
+    """本进程仍持有文件句柄时，保持「宿主上传中」的判定。"""
+    monkeypatch.setattr(plugin_module, "_process_has_open_file", lambda _p: True)
+    instance = plugin_module.U115AutoUpload()
+    path = Path("/tmp/u115-live-test.mkv")
+    key = module_md5(plugin_module, path.as_posix())
+    fresh_progress._snapshots[key] = _snapshot(42)
+
+    assert instance._U115AutoUpload__host_upload_active(path) is True
+    assert fresh_progress.end_calls == []
+
+
+def test_host_upload_active_unknown_fallback(
+    plugin_module: Any, fresh_progress: Any, monkeypatch: Any
+) -> None:
+    """无法确认句柄时退回进度值跟踪；停滞超窗口后放行。"""
+    monkeypatch.setattr(plugin_module, "_process_has_open_file", lambda _p: None)
+    instance = plugin_module.U115AutoUpload()
+    path = Path("/tmp/u115-unknown-test.mkv")
+    key = module_md5(plugin_module, path.as_posix())
+    fresh_progress._snapshots[key] = _snapshot(42)
+
+    assert instance._U115AutoUpload__host_upload_active(path) is True
+    instance._host_progress_state[path.as_posix()]["since"] -= 10000
+    assert instance._U115AutoUpload__host_upload_active(path) is False
+    assert key in fresh_progress.end_calls
+
+
+def test_host_progress_state_persists(
+    plugin_module: Any, fresh_progress: Any, monkeypatch: Any
+) -> None:
     """跟踪状态写入插件数据，重载后可继续累计时间。"""
+    monkeypatch.setattr(plugin_module, "_process_has_open_file", lambda _p: None)
     instance = plugin_module.U115AutoUpload()
     path = Path("/tmp/u115-persist-test.mkv")
     key = module_md5(plugin_module, path.as_posix())

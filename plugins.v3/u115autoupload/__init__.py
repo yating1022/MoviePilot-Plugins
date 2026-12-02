@@ -120,23 +120,17 @@ def _track_host_upload(
     previous: Optional[Dict[str, Any]],
     now: float,
     stale_seconds: float,
-    open_in_process: Optional[bool] = None,
-    closed_grace_seconds: float = 120.0,
 ) -> Tuple[bool, Optional[Dict[str, Any]]]:
     """
     根据宿主进度快照判断该文件的上传是否仍在推进。
 
-    宿主 `transfer_process()` 只在上传正常结束时调用 `progress.end()`；上传被
-    取消、抛异常或进程重启时快照会一直保持 `enable=True`（缓存 TTL 24 小时）。
-    因此不能只看 `enable` 标志，还要跟踪进度值：长时间没有任何推进就判定为
-    残留快照，允许重新上传。
+    只在无法确认文件句柄时作为兜底：跟踪进度值，长时间没有变化才判定残留。
+    「本进程没有打开该文件」由调用方直接判定残留，不走这里。
 
     :param snapshot: 宿主 ProgressHelper 快照；None 表示没有进度
     :param previous: 上一次的跟踪状态，含 value/since/stale
     :param now: 当前墙钟时间（与持久化状态的 since 同一时钟）
     :param stale_seconds: 进度值多久没有变化就判定为残留
-    :param open_in_process: 本进程是否打开着该文件；None 表示无法判断
-    :param closed_grace_seconds: 确认没有文件句柄时，进度停滞多久即可判定残留
     :return: (是否仍在推进, 新的跟踪状态；None 表示该清掉跟踪)
     """
     if not snapshot or not snapshot.get("enable"):
@@ -152,15 +146,8 @@ def _track_host_upload(
         # 第一次看到或进度值有变化：认为确实在上传
         return True, {"value": value, "since": now, "stale": False}
     if previous.get("stale"):
-        if open_in_process:
-            # 之前判过残留，但现在进程里又有该文件的句柄：新的上传开始了
-            return True, {"value": value, "since": now, "stale": False}
         return False, previous
-    limit = max(stale_seconds, 0)
-    if open_in_process is False:
-        # 本进程没有该文件的句柄，几乎可以确定上传已中断，不必等满整个窗口
-        limit = min(limit, max(closed_grace_seconds, 0))
-    if now - float(previous.get("since") or now) >= limit:
+    if now - float(previous.get("since") or now) >= max(stale_seconds, 0):
         return False, {**previous, "stale": True}
     return True, previous
 
@@ -484,7 +471,7 @@ class U115AutoUpload(_PluginBase):
 
     plugin_name = "115 目录秒传上传"
     plugin_desc = "实时监控本地目录，新文件先探测 115 秒传，重试 x 次后回退普通上传。"
-    plugin_version = "1.3.2"
+    plugin_version = "1.3.3"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "u115autoupload_"
@@ -1785,11 +1772,14 @@ class U115AutoUpload(_PluginBase):
 
     def __host_upload_active(self, local_path: Path) -> bool:
         """
-        检查宿主进度缓存里是否仍有该文件的上传在推进。
+        检查宿主进度缓存里是否仍有该文件的上传在进行。
 
-        只认「进度值仍在变化」的上传：上传被取消或抛异常时宿主不会关闭进度，
-        快照会残留 24 小时，长时间没有推进就当作残留并放开上传。
-        观察时间用墙钟并持久化，插件重载后继续累计，不会重新等一轮。
+        宿主的进度快照只在上传正常结束时才会关闭；上传被取消、抛异常或进程
+        重启时快照会残留 enable=True（缓存 TTL 24 小时）。所以不能只看这个
+        标志，必须确认「真的还有线程在读这个文件」：
+
+        - 本进程没有任何线程打开该文件 → 快照必为残留，立刻清理并放行上传
+        - 无法确认文件句柄（非 Linux 等）→ 兜底按进度值是否在推进判断
         """
         key = local_path.as_posix()
         try:
@@ -1800,41 +1790,57 @@ class U115AutoUpload(_PluginBase):
         except Exception:
             self.__forget_host_progress(key)
             return False
+        if not snapshot or not snapshot.get("enable"):
+            self.__forget_host_progress(key)
+            return False
+        try:
+            value = float(snapshot.get("value") or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value >= 100:
+            # 进度 100% 却没被 end() 关闭：上传已结束，快照只是没清理
+            self.__forget_host_progress(key)
+            self.__release_host_progress(local_path)
+            return False
+
+        open_in_process = _process_has_open_file(local_path)
+        if open_in_process is True:
+            # 进程里确实有线程在读这个文件：无论进度值如何都按"上传中"处理，
+            # 避免误判残留后和真实上传并发写同一目标
+            self.__forget_host_progress(key)
+            return True
+        if open_in_process is False:
+            # 本进程没有该文件的句柄，任何 enable 快照都只可能是残留
+            self.__forget_host_progress(key)
+            logger.warn(
+                f"【115自动上传】宿主进度快照没有对应的上传在读该文件，"
+                f"判定为残留并清理后继续上传：{local_path}"
+            )
+            self.__release_host_progress(local_path)
+            return False
+
         state: Optional[Dict[str, Any]] = None
+        became_stale = False
         with self._host_progress_lock:
             previous = self._host_progress_state.get(key)
-            open_in_process = (
-                _process_has_open_file(local_path)
-                if snapshot and snapshot.get("enable")
-                else None
-            )
             active, state = _track_host_upload(
                 snapshot,
                 previous,
                 time.time(),
                 self._host_progress_stale_seconds,
-                open_in_process,
             )
             if state is None:
                 self._host_progress_state.pop(key, None)
             else:
                 self._host_progress_state[key] = state
-            changed = state != previous
             became_stale = bool(
                 state
                 and state.get("stale")
                 and not (previous or {}).get("stale")
             )
             # 只在新增/移除跟踪、或进入残留状态时落盘，避免随进度值频繁写库
-            if changed and (
-                previous is None
-                or state is None
-                or became_stale
-            ):
+            if state != previous and (previous is None or state is None or became_stale):
                 self.__save_host_progress_state()
-        if state is None and snapshot and snapshot.get("enable"):
-            # 进度已 100% 但没被结束：清掉残留显示即可，不阻塞上传
-            self.__release_host_progress(local_path)
         if became_stale:
             logger.warn(
                 f"【115自动上传】宿主上传进度已 "
