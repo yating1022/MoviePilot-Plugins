@@ -324,3 +324,40 @@ def test_stop_event_cancels_before_write(tmp_path: Path) -> None:
     outcome = syncer.full_sync({"A/a.strm": _target()}, {})
     assert outcome.cancelled is True
     assert not (tmp_path / "out" / "A" / "a.strm").exists()
+
+
+def test_write_temp_name_does_not_append_to_target_name(tmp_path: Path) -> None:
+    """临时文件名固定短名，避免长原名追加后缀后触发 ENAMETOOLONG。"""
+    root = tmp_path / "out"
+    syncer = syncer_module.StrmSyncer(root, cleanup=True)
+    observed: list = []
+    original_replace = syncer_module.os.replace
+
+    def spy_replace(src: Any, dst: Any) -> None:
+        observed.append(Path(src).name)
+        original_replace(src, dst)
+
+    syncer_module.os.replace = spy_replace
+    try:
+        outcome = syncer.full_sync({"A/a.strm": _target()}, {})
+    finally:
+        syncer_module.os.replace = original_replace
+    assert outcome.errors == []
+    assert observed
+    assert observed[0].startswith(".gdrivestrm-")
+    assert len(observed[0]) <= 64
+
+
+def test_write_supports_long_target_name(tmp_path: Path) -> None:
+    """目标名接近单名上限时仍能写入（临时名不再放大长度）。"""
+    root = tmp_path / "out"
+    syncer = syncer_module.StrmSyncer(root, cleanup=True)
+    segment = "[ピンクパイナップル] " + "長" * 100 + " [JDXA-56082].strm"
+    relative = f"A/{segment}"
+    outcome = syncer.full_sync({relative: _target(relative)}, {})
+    assert outcome.errors == []
+    assert (root / "A" / segment).read_text(encoding="utf-8") == (
+        "https://example.test/f1"
+    )
+    assert outcome.added[0].rel_path == relative
+

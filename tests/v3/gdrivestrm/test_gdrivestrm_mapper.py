@@ -215,3 +215,68 @@ def test_build_targets_path_mode() -> None:
         path_prefix="/home/googleDevice",
     )
     assert targets["A/B/C/D/a.strm"].url == "/home/googleDevice/A/B/C/D/a.mkv"
+
+
+def test_build_target_keeps_long_name_within_limit() -> None:
+    """末尾带 .strm 后仍在单名上限内的长文件名保持原样。"""
+    name = "[ピンクパイナップル] " + "长" * 50 + ".mkv"
+    target = mapper.build_target(
+        _file(name=name, path=f"/A/{name}"), "/", EXTENSIONS, URL
+    )
+    assert target is not None
+    segment = target.rel_path.rsplit("/", 1)[-1]
+    assert segment == name.rsplit(".", 1)[0] + ".strm"
+    assert len(segment.encode("utf-8")) <= mapper.MAX_SEGMENT_BYTES
+
+
+def test_build_target_shortens_too_long_segment() -> None:
+    """超过单名上限的文件名被截断，保留 .strm 后缀且每段合规。"""
+    name = "[ピンクパイナップル] " + "長" * 120 + f" [JDXA-56082].mkv"
+    target = mapper.build_target(
+        _file(name=name, path=f"/A/{name}"), "/", EXTENSIONS, URL
+    )
+    assert target is not None
+    assert target.rel_path.startswith("A/")
+    segment = target.rel_path.rsplit("/", 1)[-1]
+    assert segment.endswith(" [JDXA-56082].strm")
+    assert len(segment.encode("utf-8")) <= mapper.SEGMENT_BUDGET_BYTES
+    # 源路径与内容不受截断影响
+    assert target.source_path.endswith(name)
+    assert target.url.endswith("file-1?alt=media&supportsAllDrives=true")
+
+
+def test_build_target_shortened_name_is_stable_and_distinct() -> None:
+    """截断结果稳定，且不同原名不会因截断而互相覆盖。"""
+    prefix = "[ピンクパイナップル] " + "長" * 120
+    first = prefix + " [JDXA-56082].mkv"
+    second = prefix + " [JDXA-56083].mkv"
+    one = mapper.build_target(_file(name=first, path=f"/A/{first}"), "/", EXTENSIONS, URL)
+    again = mapper.build_target(_file(name=first, path=f"/A/{first}"), "/", EXTENSIONS, URL)
+    other = mapper.build_target(_file(name=second, path=f"/A/{second}"), "/", EXTENSIONS, URL)
+    assert one is not None and other is not None and again is not None
+    assert one.rel_path == again.rel_path
+    assert one.rel_path != other.rel_path
+    assert one.rel_path.endswith(" [JDXA-56082].strm")
+    assert other.rel_path.endswith(" [JDXA-56083].strm")
+
+
+def test_build_target_shortens_long_directory_segment() -> None:
+    """超长目录名同样被截断，且不破坏层级分隔。"""
+    folder = "长目录" * 40
+    target = mapper.build_target(
+        _file(name="a.mkv", path=f"/{folder}/a.mkv"), "/", EXTENSIONS, URL
+    )
+    assert target is not None
+    parts = target.rel_path.split("/")
+    assert len(parts) == 2
+    assert parts[1] == "a.strm"
+    assert len(parts[0].encode("utf-8")) <= mapper.SEGMENT_BUDGET_BYTES
+    assert target.source_path == f"/{folder}/a.mkv"
+
+
+def test_shorten_segment_respects_utf8_boundaries() -> None:
+    """截断按 UTF-8 字节计算，不会切出非法字符。"""
+    shortened = mapper.shorten_segment("字" * 200, limit=50)
+    assert len(shortened.encode("utf-8")) <= 50
+    assert shortened  # 可正常解码（不抛 UnicodeDecodeError）
+

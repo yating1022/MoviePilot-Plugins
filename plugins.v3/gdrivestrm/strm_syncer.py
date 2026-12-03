@@ -408,12 +408,16 @@ class StrmSyncer:
         return True
 
     def _write(self, relative: str, content: str) -> None:
-        """原子写入 STRM 内容。"""
+        """原子写入 STRM 内容。
+
+        临时文件名使用固定短名，不拼接原文件名：原文件名本身可能已接近
+        文件系统的单名 255 字节上限，再追加后缀会触发 ``ENAMETOOLONG``。
+        """
         path = self._absolute(relative)
         if not self._inside(path):
             raise OSError("目标路径越界")
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.parent / f".{path.name}.tmp-{uuid.uuid4().hex}"
+        temporary = path.parent / f".gdrivestrm-{uuid.uuid4().hex}.tmp"
         try:
             temporary.write_text(content, encoding="utf-8")
             os.replace(temporary, path)

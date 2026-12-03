@@ -61,6 +61,14 @@ StrmSyncer.apply_changes(
   快捷方式使用节点自身树路径。
 - 切换模式或前缀后不需要清记录：同步器按内容字符串比较，
   不一致即重写旧 `.strm`。
+- **单段文件名上限**：文件系统单段最多 255 字节（UTF-8），映射层按
+  `SEGMENT_BUDGET_BYTES=236` 留余量。超过预算的段由
+  `shorten_rel_path` 逐段截断为「头部 + `~<sha1前8位>` + 尾部32字节 + 扩展名」，
+  结果只依赖原名，因此稳定可复现；不同原名哈希不同，不会互相覆盖。
+  截断只作用于落盘相对路径，`source_path`、记录与路径模式内容仍用原路径。
+  已在上限内（如 225 字节的日文长名）的文件保持原名，不做无谓迁移。
+- **原子写临时名**：临时文件固定为 `.gdrivestrm-<uuid>.tmp`，绝不拼接原文件名；
+  在原名后追加后缀会把接近 255 字节的名字推过上限并触发 `Errno 36`。
 
 ### 4. Validation & Error Matrix
 
@@ -88,7 +96,12 @@ StrmSyncer.apply_changes(
   - `root_path` 裁剪后内容不含虚拟根。
 - `tests/v3/gdrivestrm/test_gdrivestrm_syncer.py`
   - `apply_changes` 路径模式写入内容；
-  - 旧直链内容被重写为路径。
+  - 旧直链内容被重写为路径；
+  - 临时文件名为固定短名，且接近单名上限的目标仍能写入。
+- `tests/v3/gdrivestrm/test_gdrivestrm_mapper.py`
+  - 超长段被截断且 `.strm` 后缀保留；
+  - 截断稳定、不同原名不碰撞；
+  - 预算内的长名（225 字节级）不被改动。
 - `tests/v3/gdrivestrm/test_gdrivestrm_runtime.py`
   - 全量同步写出预期路径内容；
   - 空前缀导致 meta `failed` 且无文件；

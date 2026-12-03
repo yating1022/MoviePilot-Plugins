@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, Iterable, Optional
@@ -28,6 +29,14 @@ DEFAULT_VIDEO_EXTENSIONS = (
 # 永远不会作为视频源处理的扩展名（避免 strm 套 strm）
 _NEVER_EXTENSIONS = frozenset({"strm"})
 _SPLIT = re.compile(r"[,;\s]+")
+
+# ext4/xfs 等主流文件系统的单个文件名上限是 255 字节（UTF-8 计）。
+# 预算再留 19 字节余量，便于后续在文件名上追加临时后缀或适配平台差异。
+MAX_SEGMENT_BYTES = 255
+SEGMENT_BUDGET_BYTES = 236
+_SHORTEN_HASH_LENGTH = 8
+# 截断时额外保留的原名结尾字节数，留住发布组/集数这类尾部标记
+_SHORTEN_TAIL_BYTES = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +218,95 @@ def join_path_prefix(prefix: Any, relative: Any) -> str:
     return f"{text}/{rel}"
 
 
+def _byte_length(text: str) -> int:
+    """按 UTF-8 计算字符串占用的字节数。"""
+    return len(text.encode("utf-8"))
+
+
+def _truncate_to_bytes(text: str, limit: int) -> str:
+    """从尾部截断字符串，保证 UTF-8 字节数不超过上限。"""
+    if limit <= 0:
+        return ""
+    if _byte_length(text) <= limit:
+        return text
+    encoded = text.encode("utf-8")[:limit]
+    # 逐字节回退，避免把多字节字符截成非法序列
+    while encoded:
+        try:
+            return encoded.decode("utf-8")
+        except UnicodeDecodeError:
+            encoded = encoded[:-1]
+    return ""
+
+
+def _tail_to_bytes(text: str, limit: int) -> str:
+    """从头部截断字符串，保证尾部 ``limit`` 字节以内。"""
+    if limit <= 0 or not text:
+        return ""
+    if _byte_length(text) <= limit:
+        return text
+    encoded = text.encode("utf-8")[-limit:]
+    # 逐字节丢弃，避免把多字节字符截成非法序列
+    while encoded:
+        try:
+            return encoded.decode("utf-8")
+        except UnicodeDecodeError:
+            encoded = encoded[1:]
+    return ""
+
+
+def shorten_segment(
+    segment: str, limit: int = SEGMENT_BUDGET_BYTES
+) -> str:
+    """
+    把超长的单个路径段截断到字节上限内，保留头、尾与短哈希。
+
+    - 原名已在预算内时原样返回，保证绝大多数文件不受影响；
+    - 保留扩展名和结尾 ``_SHORTEN_TAIL_BYTES`` 字节（发布组、集数等），
+      便于媒体服务器识别；
+    - 截断结果的哈希基于原名，因此同一原名总是得到同一路径，
+      重命名/重复同步都不会漂移；
+    - 不同原名即使截断后的可读部分相同，也会因哈希不同而互不覆盖。
+
+    :param segment: 单个文件名或目录名（不含 ``/``）
+    :param limit: 允许的最大 UTF-8 字节数
+    :return: 截断后的名字
+    """
+    if not segment or _byte_length(segment) <= limit:
+        return segment
+    suffix = ""
+    stem = segment
+    index = segment.rfind(".")
+    if 0 < index and len(segment) - index <= 16:
+        suffix = segment[index:]
+        stem = segment[:index]
+    digest = hashlib.sha1(segment.encode("utf-8")).hexdigest()[
+        :_SHORTEN_HASH_LENGTH
+    ]
+    marker = f"~{digest}"
+    available = limit - _byte_length(marker) - _byte_length(suffix)
+    tail = _tail_to_bytes(stem, min(_SHORTEN_TAIL_BYTES, available // 2))
+    head = _truncate_to_bytes(stem, max(available - _byte_length(tail), 0))
+    return f"{head}{marker}{tail}{suffix}"
+
+
+def shorten_rel_path(
+    relative: str, limit: int = SEGMENT_BUDGET_BYTES
+) -> str:
+    """
+    逐段截断超长相对路径，保证每一段都不超过字节上限。
+
+    :param relative: POSIX 风格相对路径
+    :param limit: 单段允许的最大 UTF-8 字节数
+    :return: 逐段截断后的相对路径
+    """
+    if not relative:
+        return relative
+    return "/".join(
+        shorten_segment(segment, limit) for segment in relative.split("/")
+    )
+
+
 def build_target(
     tree_file: TreeFile,
     root_path: Any,
@@ -234,6 +332,10 @@ def build_target(
     relative = strip_root_path(tree_file.path, root_path)
     if not relative or not is_safe_rel_path(relative):
         return None
+    strm_path = relative.rsplit(".", 1)[0] + ".strm"
+    # 先补 .strm 再截断，保证后缀不会被切掉；源相对路径不截断，
+    # 留给内容（本地路径模式）和记录保持与目录树一致。
+    strm_path = shorten_rel_path(strm_path)
     if content_mode == CONTENT_MODE_PATH:
         content: Optional[str] = join_path_prefix(path_prefix, relative)
     else:
@@ -244,7 +346,7 @@ def build_target(
     if not content:
         return None
     return StrmTarget(
-        rel_path=relative.rsplit(".", 1)[0] + ".strm",
+        rel_path=strm_path,
         source_file_id=str(tree_file.file_id or "").strip(),
         source_path=str(tree_file.path or ""),
         url=content,
