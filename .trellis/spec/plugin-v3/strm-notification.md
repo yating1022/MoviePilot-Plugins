@@ -37,8 +37,11 @@ GDriveStrm._notify_additions(outcome: SyncOutcome) -> None
 - 分组键是「剧集目录 + 季度目录」：路径形如
   `.../某剧 (2023)/Season 3/E01.mkv` 时，剧集目录是 `Season 3` 的父目录，
   季度标签是该目录名；没有季度目录时季度标签为空串，按所在目录分组。
-- 消息类型必须是 `MessageType.Organize`，这样渠道会按媒体卡片渲染；
-  `ctype` 不要设置，避免宿主用 `organizeSuccess` 模板覆盖我们拼好的标题正文。
+- 消息类型必须是 `MessageType.Plugin`（插件）。宿主 `check_message` 会按每个
+  渠道配置的 `switchs` 过滤消息类型，未勾选「整理入库」的渠道会**静默丢弃**
+  `MessageType.Organize`；插件类消息应使用「插件」类型，与 `u115autoupload` 一致。
+- 卡片样式不依赖消息类型：渠道只要收到 `image` 就按带图卡片发送；
+  `ctype` 不要设置，避免宿主模板覆盖我们拼好的标题正文。
 - 海报与标题按目标路径查宿主整理历史（`transferhistory.dest`），
   `title / year / image / type` 直接取记录字段；查不到时退回目录名，通知仍然发出。
 - 单次同步最多发 `MAX_NOTIFY_GROUPS(10)` 条分组卡片；
@@ -59,6 +62,7 @@ GDriveStrm._notify_additions(outcome: SyncOutcome) -> None
 | 整理历史接口导入失败/抛错 | 整体降级为「无媒体信息」，照常发送 |
 | 分组数 > 10 | 前 10 组各发一条，剩余合并成汇总 |
 | 单组集数 > 12 | 展示前 12 个并追加 `等 N 个` |
+| 渠道未勾选「插件」消息类型 | 宿主静默丢弃，插件日志仍显示已发送（宿主侧无回执） |
 | `post_message` 抛异常 | 记日志并继续发送其余卡片，同步状态不受影响 |
 
 ## 5. Good / Base / Bad Cases
@@ -84,7 +88,7 @@ GDriveStrm._notify_additions(outcome: SyncOutcome) -> None
 
 ```python
 for item in outcome.added:
-    self.post_message(mtype=MessageType.Organize, title=item.rel_path)
+    self.post_message(mtype=MessageType.Plugin, title=item.rel_path)
 ```
 
 #### Correct
@@ -93,7 +97,7 @@ for item in outcome.added:
 messages = collect_notifications(additions)   # 按剧集+季度聚合、有上限
 for message in messages:
     self.post_message(
-        mtype=MessageType.Organize,
+        mtype=MessageType.Plugin,
         title=message.title,
         text=message.text,
         image=message.image or None,
