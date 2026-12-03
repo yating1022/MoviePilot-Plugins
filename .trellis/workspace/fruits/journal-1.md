@@ -183,3 +183,81 @@ GDriveStrm 新增 content_mode/path_prefix 配置，支持写入本地挂载路�
 ### Next Steps
 
 - None - task complete
+
+
+## Session 6: GDriveStrm 通知修复与源路径前缀配置
+
+**Date**: 2026-12-03
+**Task**: GDriveStrm 通知修复与源路径前缀配置
+**Branch**: `main`
+
+### Summary
+
+通知改用插件消息类型修复渠道过滤；新增通知源路径前缀配置，按完整路径段过滤非媒体库目录；255 项测试通过。
+
+### Main Changes
+
+## Goal
+
+修复 GDriveStrm 生成 STRM 后通知收不到，并支持按目录树源路径前缀限定通知范围。
+
+## Root Cause
+
+宿主 `app/modules/__init__.py` 的 `check_message` 会按每个通知渠道配置的
+`switchs` 过滤消息类型；原实现使用 `MessageType.Organize`（整理入库），
+未勾选该类型的渠道会把消息静默丢弃，而插件 `post_message` 不报错，
+日志仍显示「已发送」。
+
+## Changes
+
+- 通知消息类型改为 `MessageType.Plugin`（插件），与 `u115autoupload` 一致；
+  卡片样式不依赖消息类型，海报仍正常发送。
+- 新增配置 `notify_source_prefixes`：逗号/分号/换行分隔，作用于目录树的
+  源路径（`source_path`，缺失时退回 `rel_path`），按完整路径段匹配；
+  留空（含单独的 `/`）表示不过滤。
+- 过滤在分组之前执行；全部未命中时只写一条 INFO 跳过日志。
+- 版本 `1.1.0` → `1.1.1`（消息类型修复）→ `1.2.0`（前缀配置）。
+- 同步更新插件 README、根 README、`package.v3.json` 与
+  `.trellis/spec/plugin-v3/strm-notification.md`。
+
+## Testing
+
+- `python -m pytest tests/v3 -q` → 255 passed。
+- 新增测试覆盖：前缀解析规整、完整路径段匹配（不误命中相近目录）、
+  过滤后分组、全部未命中、运行时前缀过滤。
+
+## Git Commits
+
+| Hash | Message |
+|------|---------|
+| `0d36a2d` | fix(gdrivestrm): 通知改用插件消息类型，修复渠道过滤导致收不到 |
+| `fc1bbb6` | feat(gdrivestrm): 新增通知源路径前缀配置 |
+
+## Status
+
+[OK] Completed — 已推送 main。
+
+## Notes
+
+- 使用前需在通知渠道勾选「插件」消息类型。
+- 通知源路径前缀填写目录树中的云端路径，例如 `/媒体库/电影,/媒体库/电视剧`。
+
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `0d36a2d` | (see git log) |
+| `fc1bbb6` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete

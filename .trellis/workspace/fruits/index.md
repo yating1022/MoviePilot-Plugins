@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 5
-- **Last Active**: 2026-11-25
+- **Total Sessions**: 6
+- **Last Active**: 2026-12-03
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~185 | Active |
+| `journal-1.md` | ~263 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 6 | 2026-12-03 | GDriveStrm 通知修复与源路径前缀配置 | `0d36a2d`, `fc1bbb6` | `main` |
 | 5 | 2026-11-25 | GDriveStrm 本地路径内容与 GDriveTree 归档名称容错 | `9a4d752`, `80064ff`, `b6532e2`, `f1f36d6` | `main` |
 | 4 | 2026-11-24 | 收尾：修正根 README 版本并合入 main | `3129a68` | `main` |
 | 3 | 2026-11-24 | GDriveStorage 配置同步：定时/手动推送与接收端接口文档 | `0db5f3e`, `da9d20d`, `349da74` | `feat/gdrive-config-sync` |
