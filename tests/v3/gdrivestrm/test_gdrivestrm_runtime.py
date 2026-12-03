@@ -556,7 +556,7 @@ def test_notify_sends_media_card_per_season(
     monkeypatch.setattr(
         plugin_module,
         "collect_notifications",
-        lambda additions: [
+        lambda additions, source_prefixes=(): [
             plugin_module.strm_notify.build_notification(
                 plugin_module.strm_notify.group_additions(additions)[0]
             )
@@ -577,6 +577,27 @@ def test_notify_sends_media_card_per_season(
     assert "已生成 STRM" in message["title"]
     assert "第 3 季" in message["title"]
     assert "共 2 个文件" in message["text"]
+
+
+def test_notify_respects_source_prefixes(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """配置源路径前缀后，只有命中的新增文件才发通知。"""
+    instance = _new_plugin(
+        plugin_module,
+        tmp_path / "out",
+        notify=True,
+        notify_source_prefixes="/媒体库/电视剧",
+    )
+    assert instance._notify_source_prefixes == ("/媒体库/电视剧",)
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _video("f1", "/媒体库/电视剧/A/a.mkv"),
+        _video("f2", "/其他目录/B/b.mkv"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    assert len(instance.messages) == 1
+    assert "A" in instance.messages[0]["title"]
 
 
 def test_notify_disabled_by_default(tmp_path: Path, plugin_module: Any) -> None:

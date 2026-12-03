@@ -40,11 +40,16 @@ from .strm_mapper import (
     parse_extensions,
 )
 from .strm_syncer import StrmRecordData, StrmSyncer, SyncOutcome
-from .strm_notify import StrmAddition, collect_notifications
+from .strm_notify import (
+    StrmAddition,
+    collect_notifications,
+    parse_source_prefixes,
+)
 from .tree_source import TreeSourceError, probe, read_root_path, read_snapshot
 
 DEFAULT_TREE_PLUGIN = "GDriveTree"
 DEFAULT_OUTPUT_DIR = "/config/strm"
+DEFAULT_NOTIFY_SOURCE_PREFIXES = ""
 DEFAULT_SYNC_INTERVAL_MINUTES = 10
 DEFAULT_PAGE_SIZE = 20
 COALESCE_SECONDS = 1.0
@@ -156,7 +161,7 @@ class GDriveStrm(_PluginBase):
         "读取 Google Drive 目录树，把视频文件映射为本地 STRM；"
         "支持目录树事件增量、定时同步与全量同步。"
     )
-    plugin_version = "1.1.1"
+    plugin_version = "1.2.0"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "gdrivestrm_"
@@ -177,6 +182,7 @@ class GDriveStrm(_PluginBase):
         self._event_watch = True
         self._cleanup = True
         self._notify = False
+        self._notify_source_prefixes: Tuple[str, ...] = ()
         self._auto_sync = False
         self._sync_interval_minutes = DEFAULT_SYNC_INTERVAL_MINUTES
         self._page_size = DEFAULT_PAGE_SIZE
@@ -204,6 +210,9 @@ class GDriveStrm(_PluginBase):
         self._event_watch = bool(cfg["event_watch"])
         self._cleanup = bool(cfg["cleanup"])
         self._notify = bool(cfg["notify"])
+        self._notify_source_prefixes = parse_source_prefixes(
+            cfg["notify_source_prefixes"]
+        )
         self._auto_sync = bool(cfg["auto_sync"])
         self._sync_interval_minutes = cfg["sync_interval_minutes"]
         self._page_size = cfg["page_size"]
@@ -282,6 +291,10 @@ class GDriveStrm(_PluginBase):
             "event_watch": bool(cfg.get("event_watch", True)),
             "cleanup": bool(cfg.get("cleanup", True)),
             "notify": bool(cfg.get("notify")),
+            "notify_source_prefixes": str(
+                cfg.get("notify_source_prefixes")
+                or DEFAULT_NOTIFY_SOURCE_PREFIXES
+            ).strip(),
             "auto_sync": bool(cfg.get("auto_sync")),
             "sync_interval_minutes": _clamp_int(
                 cfg.get("sync_interval_minutes"),
@@ -349,6 +362,30 @@ class GDriveStrm(_PluginBase):
                                     "props": {
                                         "model": "notify",
                                         "label": "生成 STRM 时发送通知",
+                                    },
+                                }],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "notify_source_prefixes",
+                                        "label": "通知源路径前缀",
+                                        "placeholder": "/媒体库/电影, /媒体库/电视剧",
+                                        "hint": (
+                                            "留空表示所有新增都通知；填写后仅目录树源路径"
+                                            "命中任一前缀（按完整路径段）才发送。"
+                                            "逗号/分号/换行分隔，例如 "
+                                            "/媒体库/电影,/媒体库/电视剧"
+                                        ),
+                                        "persistent-hint": True,
                                     },
                                 }],
                             },
@@ -517,6 +554,7 @@ class GDriveStrm(_PluginBase):
             "event_watch": True,
             "cleanup": True,
             "notify": False,
+            "notify_source_prefixes": DEFAULT_NOTIFY_SOURCE_PREFIXES,
             "auto_sync": False,
             "sync_interval_minutes": DEFAULT_SYNC_INTERVAL_MINUTES,
             "page_size": DEFAULT_PAGE_SIZE,
@@ -903,11 +941,18 @@ class GDriveStrm(_PluginBase):
                 )
                 for item in outcome.added
             ]
-            messages = collect_notifications(additions)
+            messages = collect_notifications(
+                additions, source_prefixes=self._notify_source_prefixes
+            )
         except Exception:
             logger.exception("【GDriveStrm】构建 STRM 通知失败")
             return
         if not messages:
+            if self._notify_source_prefixes:
+                logger.info(
+                    "【GDriveStrm】新增 "
+                    f"{len(outcome.added)} 个文件均不在通知源路径前缀内，跳过通知"
+                )
             return
         sent = 0
         for message in messages:

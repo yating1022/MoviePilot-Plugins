@@ -22,10 +22,12 @@ StrmNotification(title: str, text: str, image: str = "")
 
 group_additions(additions: Iterable[StrmAddition]) -> List[StrmGroup]
 episode_labels(paths: Iterable[str]) -> List[str]
+parse_source_prefixes(raw: Any) -> Tuple[str, ...]
+matches_source_prefix(path: str, prefixes: Iterable[str]) -> bool
 build_notification(group, media=None, *, file_count=None) -> StrmNotification
 load_transfer_media(paths: Iterable[str]) -> Dict[str, StrmMediaInfo]
-collect_notifications(additions, *, media_loader=None, max_groups=10)
-    -> List[StrmNotification]
+collect_notifications(additions, *, media_loader=None, max_groups=10,
+                      source_prefixes=()) -> List[StrmNotification]
 
 # plugins.v3/gdrivestrm/__init__.py
 GDriveStrm._notify_additions(outcome: SyncOutcome) -> None
@@ -49,6 +51,11 @@ GDriveStrm._notify_additions(outcome: SyncOutcome) -> None
 - 单条卡片最多列 `MAX_EPISODES_PER_MESSAGE(12)` 个集数，超出追加 `等 N 个`。
 - 集数优先解析 `SxxExx`，其次 `第N集`、`EPN`；都无法识别时按 `第N个文件` 编号。
 - 开关 `notify` 默认关闭；关闭时不构建任何通知。
+- 配置 `notify_source_prefixes` 限定通知范围：在分组**之前**按源路径
+  （`source_path`，缺失时退回 `rel_path`）过滤。前缀按完整路径段匹配，
+  `/媒体库/动漫` 命中 `/媒体库/动漫/X` 但不命中 `/媒体库/动漫2/X`；
+  配置为空（含单独的 `/`）表示不过滤。全部未命中时不发消息，只写一条
+  INFO 跳过日志。
 - 通知失败只写日志，**不得**让同步失败或回滚元数据。
 - `load_transfer_media` 的宿主导入失败必须返回空表，不许抛错。
 
@@ -63,6 +70,7 @@ GDriveStrm._notify_additions(outcome: SyncOutcome) -> None
 | 分组数 > 10 | 前 10 组各发一条，剩余合并成汇总 |
 | 单组集数 > 12 | 展示前 12 个并追加 `等 N 个` |
 | 渠道未勾选「插件」消息类型 | 宿主静默丢弃，插件日志仍显示已发送（宿主侧无回执） |
+| 新增项全部不在 `notify_source_prefixes` 内 | 不发消息，写 INFO 跳过日志 |
 | `post_message` 抛异常 | 记日志并继续发送其余卡片，同步状态不受影响 |
 
 ## 5. Good / Base / Bad Cases
@@ -77,7 +85,8 @@ GDriveStrm._notify_additions(outcome: SyncOutcome) -> None
 - `tests/v3/gdrivestrm/test_strm_notify.py`
   - 季度分组、无季度目录分组、集数解析与兜底编号；
   - 有/无媒体信息时的标题与海报；集数截断；
-  - loader 注入、loader 抛错降级、超过上限的汇总、空输入。
+  - loader 注入、loader 抛错降级、超过上限的汇总、空输入；
+  - 前缀解析规整、按路径段匹配、前缀过滤与全部未命中。
 - `tests/v3/gdrivestrm/test_gdrivestrm_runtime.py`
   - `notify=true` 时按季发一条、`notify` 默认关闭；
   - 没有新增时不发。

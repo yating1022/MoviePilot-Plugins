@@ -188,3 +188,55 @@ def test_collect_notifications_summary_when_too_many(
 def test_collect_notifications_empty(notify_module: Any) -> None:
     """没有新增时不产生任何通知。"""
     assert notify_module.collect_notifications([]) == []
+
+
+def test_parse_source_prefixes_normalizes(notify_module: Any) -> None:
+    """前缀配置统一正斜杠、去尾斜杠、去重并跳过空项。"""
+    assert notify_module.parse_source_prefixes(
+        " /媒体库/电影/ , ;\\媒体库\\电视剧\n\n/媒体库/电影 "
+    ) == ("/媒体库/电影", "/媒体库/电视剧")
+    assert notify_module.parse_source_prefixes("") == ()
+    assert notify_module.parse_source_prefixes(None) == ()
+    # 单独一个根斜杠等价于不限制
+    assert notify_module.parse_source_prefixes("/") == ()
+
+
+def test_matches_source_prefix_segment_aware(notify_module: Any) -> None:
+    """按完整路径段匹配，前缀相近的兄弟目录不应误命中。"""
+    prefixes = notify_module.parse_source_prefixes("/媒体库/动漫")
+    assert notify_module.matches_source_prefix("/媒体库/动漫/A/a.mkv", prefixes)
+    assert notify_module.matches_source_prefix("/媒体库/动漫", prefixes)
+    assert not notify_module.matches_source_prefix("/媒体库/动漫2/a.mkv", prefixes)
+    assert not notify_module.matches_source_prefix("/媒体库/电影/a.mkv", prefixes)
+    # 无前缀配置时不过滤
+    assert notify_module.matches_source_prefix("/任意/路径.mkv", ())
+
+
+def test_collect_notifications_filters_by_source_prefix(
+    notify_module: Any,
+) -> None:
+    """只保留源路径命中前缀的新增项。"""
+    additions = [
+        _addition(notify_module, "/x/1.strm", "/媒体库/电视剧/Show/Season 1/E01.mkv"),
+        _addition(notify_module, "/x/2.strm", "/其他/Show/Season 1/E02.mkv"),
+        _addition(notify_module, "/x/3.strm", "/媒体库/电视剧2/Other/E01.mkv"),
+    ]
+    messages = notify_module.collect_notifications(
+        additions,
+        media_loader=lambda paths: {},
+        source_prefixes=["/媒体库/电视剧"],
+    )
+    assert len(messages) == 1
+    assert "Show" in messages[0].title
+
+
+def test_collect_notifications_prefix_no_match_returns_empty(
+    notify_module: Any,
+) -> None:
+    """全部未命中前缀时不产生通知。"""
+    messages = notify_module.collect_notifications(
+        [_addition(notify_module, "/x/1.strm", "/别的目录/a.mkv")],
+        media_loader=lambda paths: {},
+        source_prefixes=("/媒体库/电影",),
+    )
+    assert messages == []
