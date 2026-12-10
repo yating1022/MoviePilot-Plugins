@@ -356,6 +356,108 @@ def test_get_service_respects_switches(plugin_module: Any) -> None:
     assert services[0]["kwargs"]["seconds"] == 180
 
 
+def test_gdrive_storage_instance_ids_match_by_name(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """按显示名匹配 gdrive 实例 ID，并忽略其他存储类型。"""
+    monkeypatch.setattr(
+        plugin_module,
+        "_load_system_storages",
+        lambda: [
+            {"id": "storage-a", "type": "gdrive", "name": "Google Drive"},
+            {"id": "storage-b", "type": "gdrive", "name": "Google Drive 分身"},
+            {"id": "storage-c", "type": "u115", "name": "115 网盘"},
+        ],
+    )
+    assert plugin_module._gdrive_storage_instance_ids("Google Drive") == {"storage-a"}
+
+
+def test_gdrive_storage_instance_ids_single_fallback(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """仅有一个 gdrive 实例时，显示名不一致也安全采用。"""
+    monkeypatch.setattr(
+        plugin_module,
+        "_load_system_storages",
+        lambda: [{"id": "storage-a", "type": "gdrive", "name": "旧名称"}],
+    )
+    assert plugin_module._gdrive_storage_instance_ids("Google Drive") == {"storage-a"}
+
+
+def test_gdrive_storage_instance_ids_ambiguous_returns_empty(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """多个 gdrive 实例且名称不匹配时不猜测，避免跨账号误入树。"""
+    monkeypatch.setattr(
+        plugin_module,
+        "_load_system_storages",
+        lambda: [
+            {"id": "storage-a", "type": "gdrive", "name": "账号 A"},
+            {"id": "storage-b", "type": "gdrive", "name": "账号 B"},
+        ],
+    )
+    assert plugin_module._gdrive_storage_instance_ids("Google Drive") == set()
+
+
+def test_gdrive_storage_names_include_instance_id(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """存储标识集合同时包含类型名、显示名与实例 ID。"""
+    monkeypatch.setattr(
+        plugin_module,
+        "_load_system_storages",
+        lambda: [{"id": "storage-a", "type": "gdrive", "name": "Google Drive"}],
+    )
+    instance = _new_plugin(plugin_module)
+    instance._configs["GDriveStorage"]["display_name"] = "Google Drive"
+    assert instance._gdrive_storage_names() == {
+        "gdrive",
+        "Google Drive",
+        "storage-a",
+    }
+
+
+def test_archive_event_accepts_storage_instance_id(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """整理完成事件使用存储实例 ID 时仍会入树。"""
+    monkeypatch.setattr(
+        plugin_module,
+        "_load_system_storages",
+        lambda: [{"id": "storage-a", "type": "gdrive", "name": "Google Drive"}],
+    )
+    instance = _new_plugin(plugin_module)
+    instance._configs["GDriveStorage"]["display_name"] = "Google Drive"
+    calls: List[Any] = []
+
+    class _Target:
+        storage = "storage-a"
+        fileid = "f1"
+        path = "/Movies/a.mkv"
+
+    class _TransferInfo:
+        target_item = _Target()
+
+    class _Event:
+        event_data = type(
+            "Data",
+            (),
+            {"transferinfo": _TransferInfo(), "transfer_history_id": 99},
+        )()
+
+    monkeypatch.setattr(
+        plugin_module.threading,
+        "Thread",
+        lambda target, args, name, daemon: type(
+            "ImmediateThread",
+            (),
+            {"start": lambda self: calls.append(args)},
+        )(),
+    )
+    instance.on_transfer_complete(_Event())
+    assert calls == [("f1", "/Movies/a.mkv", 99, "storage-a")]
+
+
 def test_start_refresh_requires_enabled(plugin_module: Any) -> None:
     """未启用时不允许启动刷新。"""
     instance = _new_plugin(plugin_module, {"enabled": False})

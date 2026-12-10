@@ -54,6 +54,7 @@ from .tree_events import (
 
 DEFAULT_SOURCE_PLUGIN = "GDriveStorage"
 DEFAULT_STRM_PLUGIN = "GDriveStrm"
+GDRIVE_STORAGE_TYPE = "gdrive"
 DEFAULT_ROOT_PATH = "/"
 DEFAULT_INTERVAL_HOURS = 24
 DEFAULT_MAX_PAGES = 2000
@@ -62,6 +63,79 @@ DEFAULT_PAGE_SIZE = 20
 DEFAULT_ARCHIVE_INTERVAL_MINUTES = 5
 ARCHIVE_MAX_RETRIES = 3
 ARCHIVE_SCAN_LIMIT = 50
+
+
+def _load_system_storages() -> List[Any]:
+    """
+    读取宿主系统存储配置，接口缺失时返回空列表。
+
+    MoviePilot 引入存储实例后，``FileItem.storage`` 与整理历史的
+    ``dest_storage`` 会记录 ``storage-xxx`` 形式的实例 ID，而不再只有类型名。
+    这里按宿主版本依次尝试公开的 StorageHelper 与系统配置。
+    """
+    try:
+        from app.sdk.services import StorageHelper
+    except Exception:
+        StorageHelper = None  # type: ignore[assignment]
+    if StorageHelper is not None:
+        try:
+            helper: Any = StorageHelper()
+            getter = getattr(helper, "get_storagies", None) or getattr(
+                helper, "get_storages", None
+            )
+        except Exception:
+            getter = None
+        if callable(getter):
+            try:
+                records = getter()
+            except Exception:
+                records = None
+            if isinstance(records, dict):
+                records = list(records.values())
+            if records:
+                return list(records)
+    try:
+        from app.application.configuration import get_configured_system_config
+        from app.schemas.types import SystemConfigKey
+
+        records = get_configured_system_config().get(SystemConfigKey.Storages)
+    except Exception:
+        return []
+    if isinstance(records, dict):
+        records = list(records.values())
+    return list(records or [])
+
+
+def _gdrive_storage_instance_ids(display_name: str = "") -> set:
+    """
+    返回系统存储中 Google Drive 实例的 ID。
+
+    :param display_name: 源插件配置的显示名，例如 ``Google Drive``
+    :return: 匹配的实例 ID 集合；存在多个 gdrive 实例且名称不匹配时返回空集，
+        避免把其他账号的归档误入当前目录树
+    """
+    display = str(display_name or "").strip()
+    matched: set = set()
+    candidates: set = set()
+    for record in _load_system_storages():
+        if isinstance(record, dict):
+            storage_type = str(record.get("type") or "").strip()
+            name = str(record.get("name") or "").strip()
+            instance_id = str(record.get("id") or "").strip()
+        else:
+            storage_type = str(getattr(record, "type", "") or "").strip()
+            name = str(getattr(record, "name", "") or "").strip()
+            instance_id = str(getattr(record, "id", "") or "").strip()
+        if storage_type != GDRIVE_STORAGE_TYPE or not instance_id:
+            continue
+        candidates.add(instance_id)
+        if display and name == display:
+            matched.add(instance_id)
+    if matched:
+        return matched
+    # 无分身时只有一个 gdrive 实例，名称变化也可安全采用；多实例时不猜测。
+    return candidates if len(candidates) == 1 else set()
+
 
 _PluginDBBase = plugin_declarative_base()
 
@@ -244,7 +318,7 @@ class GDriveTree(_PluginBase):
         "复用 Google Drive 存储插件的授权配置，一次性拉取文件元数据并在本地建树，"
         "把指定根目录的目录树持久化到插件自有数据库，支持手动和定时刷新。"
     )
-    plugin_version = "1.2.7"
+    plugin_version = "1.2.8"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "gdrivetree_"
@@ -842,13 +916,15 @@ class GDriveTree(_PluginBase):
         ).start()
 
     def _gdrive_storage_names(self) -> set:
-        """返回目标存储可能使用的标识（类型与显示名）。"""
+        """返回目标存储可能使用的标识（类型、显示名与实例 ID）。"""
         raw = self.get_config(self._source_plugin_id)
-        names = {"gdrive"}
+        display = ""
         if isinstance(raw, dict):
             display = str(raw.get("display_name") or "").strip()
-            if display:
-                names.add(display)
+        names = {GDRIVE_STORAGE_TYPE}
+        if display:
+            names.add(display)
+        names.update(_gdrive_storage_instance_ids(display))
         return names
 
     def _handle_event_target(

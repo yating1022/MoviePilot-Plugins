@@ -87,6 +87,22 @@ def storage_oper_selection(self, event: Event) -> None:
 - 宿主 `FileURI.from_uri("gdrive:/...")` 不会识别自定义类型，会按 local 解析。目录配置应使用独立的 `storage`/`library_storage` 字段，不要把 `type:` 前缀写进路径。
 - 插件路径解析层应容错剥离 `type:` 前缀，并拒绝 `..` 和 Windows 盘符混用。
 
+#### 存储实例 ID（2026-12 后的宿主行为）
+
+宿主引入系统存储实例后，`Storages` 配置项形如
+`{"id": "storage-6446...", "type": "gdrive", "name": "Google Drive", "config": {...}}`，
+并且**整理历史的 `dest_storage` / `dest_fileitem.storage` 会记录实例 ID**，不再只记录类型名
+（升级前是 `gdrive`）。任何按存储标识过滤归档记录或 `FileItem` 的逻辑都不能只比较
+`{"<type>", 显示名}`，否则会在宿主升级后静默失效：
+
+- 读取实例列表优先用宿主公开接口 `from app.sdk.services import StorageHelper`，
+  调用 `get_storagies()`（旧版拼写）或 `get_storages()`；接口缺失时回退
+  `app.application.configuration.get_configured_system_config()` +
+  `SystemConfigKey.Storages`。
+- 匹配规则：`type == "<type>"`；优先按显示名匹配实例；仅存在一个该类型实例时，
+  名称不一致也可采用；存在多个实例且名称不匹配时返回空集，不猜测，避免跨账号串数据。
+- 参考实现：`plugins.v3/gdrivetree/__init__.py` 的 `_gdrive_storage_instance_ids()`。
+
 ### 4.2 严格查询语义
 
 - 普通查询：不存在返回 `None`/空列表，API 故障可记录日志后返回 `None`。
