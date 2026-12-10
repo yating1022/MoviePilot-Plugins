@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/plugin-v3/storage-extension.md", "reason": "核对修复后事件与轮询对实例 ID/类型别名的匹配是否符合宿主存储契约"}
+{"file": ".trellis/spec/plugin-v3/plugin-database-and-config-sharing.md", "reason": "核对 archive_link 去重、配置复用与增量写入未被破坏"}
