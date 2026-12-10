@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 6
-- **Last Active**: 2026-12-03
+- **Total Sessions**: 7
+- **Last Active**: 2026-12-10
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~263 | Active |
+| `journal-1.md` | ~296 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 7 | 2026-12-10 | GDriveTree 归档增量识别存储实例 ID | `6d188ca` | `main` |
 | 6 | 2026-12-03 | GDriveStrm 通知修复与源路径前缀配置 | `0d36a2d`, `fc1bbb6` | `main` |
 | 5 | 2026-11-25 | GDriveStrm 本地路径内容与 GDriveTree 归档名称容错 | `9a4d752`, `80064ff`, `b6532e2`, `f1f36d6` | `main` |
 | 4 | 2026-11-24 | 收尾：修正根 README 版本并合入 main | `3129a68` | `main` |

@@ -261,3 +261,36 @@ GDriveStrm 新增 content_mode/path_prefix 配置，支持写入本地挂载路�
 ### Next Steps
 
 - None - task complete
+
+
+## Session 7: GDriveTree 归档增量识别存储实例 ID
+
+**Date**: 2026-12-10
+**Task**: GDriveTree 归档增量识别存储实例 ID
+**Branch**: `main`
+
+### Summary
+
+定位 MoviePilot 宿主升级后整理历史 dest_storage 从 gdrive 变为 storage-xxx 实例 ID，导致 GDriveTree 归档轮询与 TransferComplete 事件全部过滤新记录、只能等每日全量刷新才入树。新增 _gdrive_storage_instance_ids()，优先用 app.sdk.services.StorageHelper、缺失时回退系统存储配置，按显示名匹配 gdrive 实例；单实例可回退、多实例不猜测。版本升至 1.2.8，补 5 个回归测试，267 项测试通过；线上更新后每轮回补 50 条归档、failed=0。
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `6d188ca` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
