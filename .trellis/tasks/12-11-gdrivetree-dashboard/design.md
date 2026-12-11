@@ -4,7 +4,7 @@
 
 本设计覆盖 `plugins.v3/gdrivetree` 的三处改造：
 
-1. 新增有界可观测状态（入树事件、最近新增节点、STRM 通知结果、定时调度记录）。
+1. 新增有界可观测状态（入树事件、最近变更节点、STRM 通知结果、定时调度记录）。
 2. 在现有刷新/归档/增量入口中传播触发来源并落状态。
 3. 重写 `get_page()` 为卡片仪表盘，移除常驻提示条与节点列表。
 
@@ -19,7 +19,7 @@
 | `plugins.v3/gdrivetree/__init__.py` | 采集数据、读写插件 data、触发来源传播、组装快照、调用 `dashboard.build_dashboard()`。 |
 | `tests/v3/gdrivetree/test_telemetry.py`（新增） | 有界日志与调度估算单测。 |
 | `tests/v3/gdrivetree/test_dashboard.py`（新增） | 仪表盘组件树结构单测。 |
-| `tests/v3/gdrivetree/test_plugin_runtime.py` | 补充触发来源、STRM 状态、失败事件、页面结构回归。 |
+| `tests/v3/gdrivetree/test_plugin_runtime.py` | 补充触发来源、STRM 状态、失败状态、页面结构回归。 |
 | `.trellis/spec/plugin-v3/` | 沉淀仪表盘布局与有界日志契约。 |
 
 依赖方向：`__init__.py` → `telemetry.py` / `dashboard.py` / `tree_events.py` → 标准库。两个新模块之间不互相依赖。
@@ -50,13 +50,15 @@
       "error": ""
     }
   ],
-  "recent_added": [
+  "recent_nodes": [
     {
       "time": "2026-12-11 18:00:01",
       "path": "/Movies/示例 (2026)/示例.mkv",
       "file_id": "1AbC...",
       "is_dir": false,
       "size": 123456789,
+      "action": "added",
+      "action_label": "新增",
       "trigger": "changes",
       "trigger_label": "Kafka 变更",
       "mode": "changes",
@@ -68,8 +70,9 @@
 }
 ```
 
-- `events`：最多 20 条，最新在前。
-- `recent_added`：最多 100 条，最新在前；单个事件最多追加 50 条。
+- `events`：最多 20 条，最新在前；0 变更事件与失败事件不写入，读取时也会过滤。
+- `recent_nodes`：最多 100 条，最新在前；单个事件最多追加 50 条（新增+更新+删除合计）。
+- `action`：`added` / `updated` / `removed` / `existing`，页面显示为新增/更新/删除/已在树中。
 - 字符串统一截断：路径 1024、详情 512、错误 500、file_id 128。
 - `trigger` 枚举与标签：
 
@@ -154,10 +157,12 @@ self._record_ingest(trigger, change, mode=mode, duration=duration)
 self._publish_tree_change(change)  # 内部写 strm_status
 ```
 
-- `incremental` 模式：把 `change.added` 追加到 `recent_added`。
-- `replace` 模式：只写事件，`added = change.node_count_hint`，不写 `recent_added`，`detail` 标注“全量重建，不记录逐条新增”。
+- `incremental` 模式：把 `change.added` / `change.updated` / `change.removed` 以动作
+  `added` / `updated` / `removed` 追加到 `recent_nodes`，单事件合计最多 50 条。
+- `replace` 模式：只写事件，`added = change.node_count_hint`，不写 `recent_nodes`，`detail` 标注“全量重建，不记录逐条新增”。
+- 空事件（新增/更新/删除均为 0 且无全量计数）直接返回，不写 `events`。
 
-刷新失败/取消：在 `_run_refresh` 的 `except` 分支写事件，计数为 0，带 `error`，`mode` 仍按当前写库模式。
+刷新失败/取消：不写入 `ingest_status`，只更新 `tree_meta.error`，由页面异常提示与目录树快照卡片展示。
 
 ### 4.2 Kafka 变更
 
@@ -173,7 +178,7 @@ self._record_ingest("changes", change_set, mode="changes", detail=detail)
 
 失败/回退时：
 - 回退分支本身会调用 `start_refresh("fallback")`，由刷新路径记录事件；
-- 其他失败写 `changes` 事件，计数为 0，带错误，`detail` 带 topic/channel。
+- 其他失败只更新游标 `last_error`，不写入入树事件。
 
 ### 4.3 归档
 
@@ -241,7 +246,7 @@ self._record_ingest(
     "counts": {"done": int, "failed": int, "pending": int},
     "last_scan": {"time": str, "scanned": int, "processed": int, "failed": int, "error": str},
   },
-  "ingest": {"events": [...], "recent_added": [...]},
+  "ingest": {"events": [...], "recent_nodes": [...]},
   "actions": {"archive": bool, "webhook": bool},
 }
 ```
@@ -325,16 +330,17 @@ stale = now > next_run + grace
 
 - `telemetry.parse_ingest_status(None/{})` 返回空结构。
 - 追加 25 条事件只保留最新 20 条。
-- 追加 3 批节点后 `recent_added` 最多 100 条且最新在前。
-- 单事件最多 50 条。
-- 触发来源/方式标签映射完整。
+- 追加 3 批节点后 `recent_nodes` 最多 100 条且最新在前。
+- 单事件最多 50 条（新增+更新+删除合计）。
+- 0 变更事件在写入/读取时被过滤。
+- 触发来源/方式/动作标签映射完整。
 - `estimate_next_run`：有/无上次触发、注册时间兜底。
 - `is_scheduler_stale`：正常、超期、运行中、未启用。
 - `build_strm_status`：普通变更、全量信号、错误。
 
 ### 9.2 仪表盘结构
 
-- 正常快照生成 6 个监控卡片 + 最新入树区块。
+- 正常快照生成 7 个监控卡片 + 最新入树区块。
 - 正常状态不包含 `VAlert`。
 - 异常快照只生成 1 条 `VAlert`。
 - 无入树数据时包含空状态文案。
@@ -344,10 +350,11 @@ stale = now > next_run + grace
 
 - `start_refresh("manual")` 后 `ingest_status.events[0].trigger == "manual"`。
 - `refresh_from_scheduler()` 后 `scheduler_status.last_result == "started"`，且刷新事件 trigger 为 `scheduler`。
-- 刷新失败写入 error 事件且不写 recent_added。
+- 刷新失败只更新 `meta.error`，不写 `ingest_status`。
+- `recent_nodes` 为空时回退查询 `tree_node` 最近入库节点，`trigger=history`、`action=existing`。
+- `_run_changes_ingest` 空变更不写入 `changes` 事件；有变更时写入 trigger=`changes` 事件。
 - `_publish_tree_change` 在 STRM 开启时写 `strm_status`，关闭时不写。
 - 归档 `_upsert_nodes(detail=...)` 写入 trigger=`archive` 事件。
-- `_run_changes_ingest` 成功写入 trigger=`changes` 事件。
 - `api_clear()` 写入 trigger=`clear` 事件。
 - `get_page()` 正常状态下无 `VAlert`、无分页按钮，包含“最新入树”。
 

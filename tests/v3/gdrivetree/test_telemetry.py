@@ -26,7 +26,7 @@ def test_empty_status_is_stable(telemetry: Any) -> None:
 def test_ingest_events_trim_to_latest(telemetry: Any) -> None:
     """事件只保留最新 20 条，最新在前。"""
     status: Any = None
-    for index in range(25):
+    for index in range(1, 26):
         status = telemetry.append_ingest_event(
             status,
             trigger="manual",
@@ -37,8 +37,19 @@ def test_ingest_events_trim_to_latest(telemetry: Any) -> None:
         )
     parsed = telemetry.parse_ingest_status(status)
     assert len(parsed["events"]) == telemetry.MAX_EVENTS
-    assert parsed["events"][0]["added"] == 24
-    assert parsed["events"][-1]["added"] == 5
+    assert parsed["events"][0]["added"] == 25
+    assert parsed["events"][-1]["added"] == 6
+
+
+def test_no_op_events_are_filtered(telemetry: Any) -> None:
+    """0 新增/0 更新/0 删除的空事件不进入最新入树。"""
+    status = telemetry.append_ingest_event(
+        None,
+        trigger="changes",
+        mode="changes",
+        kind="changes",
+    )
+    assert telemetry.parse_ingest_status(status)["events"] == []
 
 
 def test_recent_nodes_trim_and_order(telemetry: Any) -> None:
@@ -63,10 +74,11 @@ def test_recent_nodes_trim_and_order(telemetry: Any) -> None:
             time_text=f"2026-12-11 10:00:0{batch}",
         )
     parsed = telemetry.parse_ingest_status(status)
-    assert len(parsed["recent_added"]) == telemetry.MAX_RECENT_NODES
-    assert parsed["recent_added"][0]["path"] == "/Movies/2-0.mkv"
-    assert parsed["recent_added"][0]["trigger_label"] == "Kafka 变更"
-    assert parsed["recent_added"][0]["mode_label"] == "变更增量"
+    assert len(parsed["recent_nodes"]) == telemetry.MAX_RECENT_NODES
+    assert parsed["recent_nodes"][0]["path"] == "/Movies/2-0.mkv"
+    assert parsed["recent_nodes"][0]["trigger_label"] == "Kafka 变更"
+    assert parsed["recent_nodes"][0]["mode_label"] == "变更增量"
+    assert parsed["recent_nodes"][0]["action_label"] == "新增"
 
 
 def test_trigger_and_mode_labels(telemetry: Any) -> None:

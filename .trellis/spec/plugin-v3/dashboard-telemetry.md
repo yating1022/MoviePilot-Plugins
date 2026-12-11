@@ -18,7 +18,7 @@
 
 | 键 | 内容 | 上限 |
 | --- | --- | --- |
-| `ingest_status` | 最近入树事件 + 最近新增节点 | 事件 20 条、节点 100 条、单事件样例 50 条 |
+| `ingest_status` | 最近入树事件 + 最近变更节点 | 事件 20 条、节点 100 条、单事件样例 50 条 |
 | `strm_status` | 最近一次 `tree.changed` 发送结果 | 样例 10 条 |
 | `scheduler_status` | 定时调度入口最近结果与累计次数 | 单条 |
 
@@ -42,12 +42,14 @@
     "detail": "定时调度触发（间隔 6 小时）",
     "error": ""
   }],
-  "recent_added": [{
+  "recent_nodes": [{
     "time": "2026-12-11 18:00:01",
     "path": "/Movies/示例.mkv",
     "file_id": "1AbC...",
     "is_dir": false,
     "size": 123456789,
+    "action": "added",
+    "action_label": "新增",
     "trigger": "changes",
     "trigger_label": "Kafka 变更",
     "mode": "changes",
@@ -57,6 +59,15 @@
   "updated_at": "2026-12-11 18:00:02"
 }
 ```
+
+`recent_nodes` 的 `action`：
+
+| action | 标签 |
+| --- | --- |
+| `added` | 新增 |
+| `updated` | 更新 |
+| `removed` | 删除 |
+| `existing` | 已在树中（回退查询历史节点时使用） |
 
 枚举必须稳定：
 
@@ -80,11 +91,14 @@
 规则：
 
 1. 每个入树入口都要传播 trigger：手动、定时、回退、Kafka、归档、清空不能混用。
-2. 刷新/增量/归档失败也写事件，计数为 0，带 `error`；不写 `recent_added`。
-3. `replace` 模式只写事件与 `node_count`，不写 `recent_added`（避免把重建行当成新增）。
-4. `clear` 事件的 `removed = node_count`，`full = true`。
-5. 读-改-写必须用独立 `threading.Lock` 串行化；写入失败只记日志，不影响主流程。
-6. 所有字符串按上限截断（路径 1024、详情 512、错误 500、file_id 128）。
+2. **只有实际发生新增/更新/删除时才写入事件。** 空通知、无变化刷新、刷新失败/中止不写入 `ingest_status`；失败通过 `tree_meta.error` 与页面异常告警展示，空通知通过 Kafka/增量同步卡片展示。
+3. `replace` 模式只写事件与 `node_count`，不写 `recent_nodes`（避免把重建行当成新增）。
+4. `clear` 事件的 `removed = node_count`、`full = true`，不写 `recent_nodes`。
+5. 增量/变更/归档事件把新增、更新、删除节点写入 `recent_nodes`，单事件最多 50 条、总量最多 100 条。
+6. 读取历史数据时过滤 0 变更事件；旧键 `recent_added` 兼容读取并归一化为 `action=added`。
+7. 若 `recent_nodes` 为空，页面回退查询 `tree_node.created_at` 最新的 20 个节点，`trigger=history`、`action=existing`，显示“未记录来源”，并提示“监控日志没有逐条来源记录，无法确定具体触发方式”。
+8. 读-改-写必须用独立 `threading.Lock` 串行化；写入失败只记日志，不影响主流程。
+9. 所有字符串按上限截断（路径 1024、详情 512、错误 500、file_id 128）。
 
 ### 2.2 `strm_status`
 
@@ -172,7 +186,7 @@ stale = now > next_run + max(10 分钟, interval * 10%)
 
 1. 纯逻辑：空状态、事件/节点裁剪、枚举标签、下次触发估算、超期判断、STRM 全量信号。
 2. 仪表盘结构：正常快照无 `VAlert`；异常时最多一条；六张卡片与「最新入树」存在；按钮 API 前缀正确。
-3. 插件运行时：手动/定时/回退/Kafka/归档/清空分别写入正确 trigger；失败写 error 事件；STRM 开关决定是否写状态。
+3. 插件运行时：手动/定时/回退/Kafka/归档/清空分别写入正确 trigger；失败不写入事件；STRM 开关决定是否写状态。
 4. `python -m py_compile` + `pytest tests/v3/gdrivetree` 通过。
 
 ## 6. Wrong vs Correct
@@ -190,7 +204,7 @@ text = "STRM 已处理通知"
 ```
 
 ```python
-# 用全量重建的行填充 recent_added
+# 用全量重建的行填充 recent_nodes
 if mode == "replace":
     status = append_recent_nodes(status, all_nodes, ...)
 ```
@@ -209,6 +223,6 @@ text = "已提交事件总线（无消费回执）"
 
 ```python
 if mode == "replace":
-    # 只写事件与 node_count，不写 recent_added
+    # 只写事件与 node_count，不写 recent_nodes
     ...
 ```

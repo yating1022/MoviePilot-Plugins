@@ -44,6 +44,13 @@ MODE_LABELS: Dict[str, str] = {
     "clear": "清空",
 }
 
+ACTION_LABELS: Dict[str, str] = {
+    "added": "新增",
+    "updated": "更新",
+    "removed": "删除",
+    "existing": "已在树中",
+}
+
 SCHEDULER_RESULT_LABELS: Dict[str, str] = {
     "started": "已启动",
     "busy": "正在运行",
@@ -70,6 +77,12 @@ def mode_label(mode: Any) -> str:
     """返回入树方式的中文标签。"""
     value = str(mode or DEFAULT_MODE)
     return MODE_LABELS.get(value, value)
+
+
+def action_label(action: Any) -> str:
+    """返回节点动作的中文标签。"""
+    value = str(action or "added")
+    return ACTION_LABELS.get(value, value)
 
 
 def scheduler_result_label(result: Any) -> str:
@@ -130,7 +143,7 @@ def _format_time(value: Optional[datetime]) -> str:
 # ----------------------------------------------------------------------
 def empty_ingest_status() -> Dict[str, Any]:
     """返回空的入树日志状态。"""
-    return {"events": [], "recent_added": [], "updated_at": ""}
+    return {"events": [], "recent_nodes": [], "updated_at": ""}
 
 
 def _normalize_event(raw: Any) -> Optional[Dict[str, Any]]:
@@ -158,11 +171,12 @@ def _normalize_event(raw: Any) -> Optional[Dict[str, Any]]:
 
 
 def _normalize_recent_node(raw: Any) -> Optional[Dict[str, Any]]:
-    """归一化单条最近新增节点。"""
+    """归一化最近变更节点。"""
     if not isinstance(raw, dict):
         return None
     trigger = str(raw.get("trigger") or DEFAULT_TRIGGER)
     mode = str(raw.get("mode") or DEFAULT_MODE)
+    action = str(raw.get("action") or "added")
     path = _text(raw.get("path"), MAX_PATH_LEN)
     file_id = _text(raw.get("file_id"), MAX_FILE_ID_LEN)
     if not path and not file_id:
@@ -173,6 +187,8 @@ def _normalize_recent_node(raw: Any) -> Optional[Dict[str, Any]]:
         "file_id": file_id,
         "is_dir": bool(raw.get("is_dir")),
         "size": _int(raw.get("size")),
+        "action": action,
+        "action_label": action_label(action),
         "trigger": trigger,
         "trigger_label": trigger_label(trigger),
         "mode": mode,
@@ -185,6 +201,9 @@ def parse_ingest_status(raw: Any) -> Dict[str, Any]:
     """
     归一化插件 data 中的入树日志。
 
+    只保留实际发生新增/更新/删除的事件；空通知与失败事件不进入
+    「最新入树」，避免页面被 0 变更记录占满。
+
     :param raw: ``get_data(INGEST_STATUS_KEY)`` 返回值
     :return: 带默认值的入树日志
     """
@@ -193,12 +212,24 @@ def parse_ingest_status(raw: Any) -> Dict[str, Any]:
     events: List[Dict[str, Any]] = []
     for item in raw.get("events") or []:
         event = _normalize_event(item)
-        if event is not None:
-            events.append(event)
+        if event is None:
+            continue
+        if not event["full"] and (
+            event["added"] + event["updated"] + event["removed"] == 0
+        ):
+            # 历史数据里可能存过 0 变更的空通知，读取时过滤。
+            continue
+        events.append(event)
         if len(events) >= MAX_EVENTS:
             break
+    raw_recent = raw.get("recent_nodes")
+    legacy = not isinstance(raw_recent, list)
+    if legacy:
+        raw_recent = raw.get("recent_added") or []
     recent: List[Dict[str, Any]] = []
-    for item in raw.get("recent_added") or []:
+    for item in raw_recent:
+        if legacy and isinstance(item, dict):
+            item = {**item, "action": "added"}
         node = _normalize_recent_node(item)
         if node is not None:
             recent.append(node)
@@ -206,7 +237,7 @@ def parse_ingest_status(raw: Any) -> Dict[str, Any]:
             break
     return {
         "events": events,
-        "recent_added": recent,
+        "recent_nodes": recent,
         "updated_at": _text(raw.get("updated_at"), 32),
     }
 
@@ -284,18 +315,22 @@ def append_ingest_event(
     )
     return {
         "events": [event] + current["events"][: MAX_EVENTS - 1],
-        "recent_added": current["recent_added"],
+        "recent_nodes": current["recent_nodes"],
         "updated_at": event["time"],
     }
 
 
 def _node_sample(node: Any) -> Optional[Dict[str, Any]]:
-    """把 TreeNodeData 或事件载荷字典转为最近节点记录。"""
+    """把 TreeNodeData、事件载荷字典或 (file_id, path) 转为最近节点记录。"""
     if isinstance(node, dict):
         path = node.get("path")
         file_id = node.get("file_id")
         is_dir = node.get("is_dir")
         size = node.get("size")
+    elif isinstance(node, (tuple, list)) and len(node) == 2:
+        file_id, path = node
+        is_dir = False
+        size = 0
     else:
         path = getattr(node, "path", "")
         file_id = getattr(node, "file_id", "")
@@ -313,9 +348,9 @@ def _node_sample(node: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def append_recent_nodes(
+def append_recent_entries(
     status: Any,
-    nodes: Iterable[Any],
+    entries: Iterable[Any],
     *,
     trigger: str,
     mode: str,
@@ -324,24 +359,30 @@ def append_recent_nodes(
     limit: int = MAX_SAMPLE_PER_EVENT,
 ) -> Dict[str, Any]:
     """
-    追加最近新增节点，单事件最多 ``limit`` 条，总量最多 ``MAX_RECENT_NODES`` 条。
+    追加最近变更节点。
 
-    :param status: 原状态（可传 None）
-    :param nodes: TreeNodeData 或事件载荷字典序列
+    :param entries: ``(action, node)`` 序列；action 为 added/updated/removed
+    :param limit: 本次最多追加条数
     :return: 新状态
     """
     current = parse_ingest_status(status)
     stamp = time_text or now_text()
     new_items: List[Dict[str, Any]] = []
     cap = max(0, min(int(limit or 0), MAX_SAMPLE_PER_EVENT))
-    for node in nodes:
+    for entry in entries:
         if len(new_items) >= cap:
             break
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            continue
+        action, node = entry
         sample = _node_sample(node)
         if sample is None:
             continue
+        action_value = str(action or "added")
         sample.update({
             "time": stamp,
+            "action": action_value,
+            "action_label": action_label(action_value),
             "trigger": str(trigger or DEFAULT_TRIGGER),
             "trigger_label": trigger_label(trigger),
             "mode": str(mode or DEFAULT_MODE),
@@ -353,9 +394,39 @@ def append_recent_nodes(
         return current
     return {
         "events": current["events"],
-        "recent_added": (new_items + current["recent_added"])[:MAX_RECENT_NODES],
+        "recent_nodes": (new_items + current["recent_nodes"])[:MAX_RECENT_NODES],
         "updated_at": stamp,
     }
+
+
+def append_recent_nodes(
+    status: Any,
+    nodes: Iterable[Any],
+    *,
+    trigger: str,
+    mode: str,
+    action: str = "added",
+    detail: str = "",
+    time_text: str = "",
+    limit: int = MAX_SAMPLE_PER_EVENT,
+) -> Dict[str, Any]:
+    """
+    追加同一种动作的最近变更节点。
+
+    :param status: 原状态（可传 None）
+    :param nodes: TreeNodeData、事件载荷字典或 ``(file_id, path)`` 元组
+    :return: 新状态
+    """
+    entries = [(action, node) for node in nodes]
+    return append_recent_entries(
+        status,
+        entries,
+        trigger=trigger,
+        mode=mode,
+        detail=detail,
+        time_text=time_text,
+        limit=limit,
+    )
 
 
 # ----------------------------------------------------------------------

@@ -739,7 +739,7 @@ def _latest_ingest(snapshot: Dict[str, Any]) -> dict:
     """构建“最新入树”区块。"""
     ingest = snapshot.get("ingest") or {}
     events = list(ingest.get("events") or [])
-    recent = list(ingest.get("recent_added") or [])
+    recent = list(ingest.get("recent_nodes") or [])
     chips: List[dict] = [
         {
             "component": "span",
@@ -747,13 +747,19 @@ def _latest_ingest(snapshot: Dict[str, Any]) -> dict:
             "text": "最新入树",
         },
         _chip(f"事件 {len(events)}", "info"),
-        _chip(f"最近节点 {len(recent)}", "info"),
+        _chip(f"最近变更 {len(recent)}", "info"),
     ]
     content: List[dict] = [{
         "component": "div",
         "props": {"class": "d-flex flex-wrap align-center ga-2 mb-2"},
         "content": chips,
     }]
+    if ingest.get("fallback"):
+        content.append({
+            "component": "div",
+            "props": {"class": "text-caption mb-2", "style": MUTED_STYLE},
+            "text": "以下为目录树中最近入库的节点；监控日志没有逐条来源记录，无法确定具体触发方式。",
+        })
     if events:
         content.append({
             "component": "div",
@@ -761,32 +767,39 @@ def _latest_ingest(snapshot: Dict[str, Any]) -> dict:
             "content": [_event_block(event) for event in events[:5]],
         })
     else:
-        content.append(_empty("暂无入树事件。"))
+        content.append(_empty("暂无入树事件。空通知与无变化刷新不会记录。"))
 
     content.append({
         "component": "div",
         "props": {"class": "text-subtitle-2 font-weight-medium mt-2 mb-1"},
-        "text": "最近新增节点",
+        "text": "最近新增 / 更新 / 删除节点",
     })
     if recent:
-        headers = ["时间", "路径", "来源", "方式", "类型", "大小"]
+        headers = ["时间", "路径", "动作", "类型", "来源 / 方式", "大小"]
         rows: List[dict] = []
         for node in recent[:20]:
-            type_chip = _chip("目录" if node.get("is_dir") else "文件", "warning" if node.get("is_dir") else "info")
+            type_chip = _chip(
+                "目录" if node.get("is_dir") else "文件",
+                "warning" if node.get("is_dir") else "info",
+            )
+            source = " · ".join(part for part in (
+                str(node.get("trigger_label") or ""),
+                str(node.get("mode_label") or ""),
+            ) if part)
             rows.append({
                 "component": "tr",
                 "content": [
                     _td(node.get("time") or "-", max_width="140px"),
                     _td(node.get("path") or "-", title=node.get("path"), max_width="420px"),
-                    _td(node.get("trigger_label") or "-", max_width="120px"),
-                    _td(node.get("mode_label") or "-", max_width="160px"),
+                    _td(node.get("action_label") or "-", max_width="80px"),
                     {"component": "td", "content": [type_chip]},
+                    _td(source or "-", max_width="180px"),
                     _td(_format_size(node.get("size")), max_width="100px"),
                 ],
             })
         content.append(_table(headers, rows, max_height="240px"))
     else:
-        content.append(_empty("暂无新增节点。全量重建模式或尚未刷新时不会记录逐条新增。"))
+        content.append(_empty("目录树暂无节点，点击「立即刷新」生成目录树。"))
 
     return {
         "component": "div",

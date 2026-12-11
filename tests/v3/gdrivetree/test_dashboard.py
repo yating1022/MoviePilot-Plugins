@@ -131,12 +131,14 @@ def _snapshot(**overrides: Any) -> Dict[str, Any]:
                 "detail": "详情页点击「立即刷新」",
                 "error": "",
             }],
-            "recent_added": [{
+            "recent_nodes": [{
                 "time": "2026-12-11 10:00:01",
                 "path": "/Movies/a.mkv",
                 "file_id": "f1",
                 "is_dir": False,
                 "size": 1024,
+                "action": "added",
+                "action_label": "新增",
                 "trigger": "manual",
                 "trigger_label": "手动刷新",
                 "mode": "incremental",
@@ -247,12 +249,12 @@ def test_expired_webhook_is_flagged(dashboard: Any) -> None:
 
 def test_empty_ingest_shows_empty_state(dashboard: Any) -> None:
     """无入树记录时显示空状态。"""
-    snapshot = _snapshot(ingest={"events": [], "recent_added": []})
+    snapshot = _snapshot(ingest={"events": [], "recent_nodes": []})
     texts: List[str] = []
     _texts(_render(dashboard, snapshot), texts)
     joined = " ".join(texts)
     assert "暂无入树事件" in joined
-    assert "暂无新增节点" in joined
+    assert "目录树暂无节点" in joined
 
 
 def test_full_strm_signal_has_no_sample(dashboard: Any) -> None:

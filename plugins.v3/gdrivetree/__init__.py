@@ -70,7 +70,7 @@ from .telemetry import (
     SCHEDULER_STATUS_KEY,
     STRM_STATUS_KEY,
     append_ingest_event,
-    append_recent_nodes,
+    append_recent_entries,
     build_strm_status,
     empty_ingest_status,
     estimate_next_run,
@@ -1657,12 +1657,10 @@ class GDriveTree(_PluginBase):
                 return False
             self._save_changes_cursor(merge_cursor(cursor, error=str(err)))
             logger.warning(f"【GDriveTree】增量同步失败：{err}")
-            self._record_changes_failure(err, notification)
             return False
         except Exception as err:
             logger.exception("【GDriveTree】增量同步出现未预期错误")
             self._save_changes_cursor(merge_cursor(cursor, error=str(err)))
-            self._record_changes_failure(err, notification)
             return False
         finally:
             if client is not None:
@@ -2137,23 +2135,18 @@ class GDriveTree(_PluginBase):
         except GDriveTreeCancelled as err:
             logger.info(f"【GDriveTree】刷新已中止：{err}")
             self._safe_failed("cancelled", str(err))
-            self._record_ingest_failure(trigger, "cancelled", str(err))
         except GDriveTreeAuthError as err:
             logger.warning(f"【GDriveTree】授权失败：{err}")
             self._safe_failed("failed", str(err))
-            self._record_ingest_failure(trigger, "failed", str(err))
         except GDriveTreeError as err:
             logger.warning(f"【GDriveTree】刷新失败：{err}")
             self._safe_failed("failed", str(err))
-            self._record_ingest_failure(trigger, "failed", str(err))
         except Exception as err:  # pragma: no cover - 兜底
             logger.exception("【GDriveTree】刷新出现未预期错误")
             if stop_event.is_set():
                 self._safe_failed("cancelled", "刷新已中止")
-                self._record_ingest_failure(trigger, "cancelled", "刷新已中止")
             else:
                 self._safe_failed("failed", f"未预期错误：{err}")
-                self._record_ingest_failure(trigger, "failed", f"未预期错误：{err}")
         finally:
             try:
                 lock.release()
@@ -3134,6 +3127,37 @@ class GDriveTree(_PluginBase):
             logger.debug("【GDriveTree】读取调度状态失败", exc_info=True)
             return parse_scheduler_status(None)
 
+    def _latest_tree_nodes(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """返回目录树中最近入库的节点，作为监控日志为空时的兜底。"""
+        try:
+            with self._session() as session:
+                stmt = (
+                    select(TreeNode)
+                    .order_by(TreeNode.created_at.desc(), TreeNode.id.desc())
+                    .limit(max(1, int(limit)))
+                )
+                rows = list(session.scalars(stmt))
+        except SQLAlchemyError:
+            logger.debug("【GDriveTree】查询最近入库节点失败", exc_info=True)
+            return []
+        return [
+            {
+                "time": _format_datetime(row.created_at),
+                "path": row.path or "",
+                "file_id": row.file_id or "",
+                "is_dir": bool(row.is_dir),
+                "size": int(row.size or 0),
+                "action": "existing",
+                "action_label": "已在树中",
+                "trigger": "history",
+                "trigger_label": "未记录来源",
+                "mode": "snapshot",
+                "mode_label": "目录树快照",
+                "detail": "监控日志未记录逐条来源",
+            }
+            for row in rows
+        ]
+
     def _record_ingest(
         self,
         trigger: str,
@@ -3157,6 +3181,9 @@ class GDriveTree(_PluginBase):
                     added = node_count
                 elif mode == "clear":
                     removed = node_count
+                if added + updated + removed <= 0 and node_count <= 0:
+                    # 空通知/无变化刷新不是「入树」，不占用最新入树事件。
+                    return
                 status = append_ingest_event(
                     status,
                     trigger=trigger,
@@ -3175,47 +3202,26 @@ class GDriveTree(_PluginBase):
                 if (
                     not error
                     and mode in {"incremental", "changes", "archive"}
-                    and change.added
                 ):
-                    status = append_recent_nodes(
-                        status,
-                        change.added,
-                        trigger=trigger,
-                        mode=mode,
-                        detail=detail,
-                        time_text=stamp,
+                    entries: List[Tuple[str, Any]] = []
+                    entries.extend(("added", node) for node in change.added)
+                    entries.extend(("updated", node) for node in change.updated)
+                    entries.extend(
+                        ("removed", {"file_id": file_id, "path": path})
+                        for file_id, path in change.removed
                     )
+                    if entries:
+                        status = append_recent_entries(
+                            status,
+                            entries,
+                            trigger=trigger,
+                            mode=mode,
+                            detail=detail,
+                            time_text=stamp,
+                        )
                 self.save_data(INGEST_STATUS_KEY, status)
         except Exception:
             logger.debug("【GDriveTree】保存入树监控日志失败", exc_info=True)
-
-    def _record_ingest_failure(self, trigger: str, status: str, error: Any) -> None:
-        """记录一次失败/中止的刷新，便于页面看到原因。"""
-        mode = "incremental" if self._incremental_write else "replace"
-        detail = "刷新已中止" if status == "cancelled" else "刷新失败"
-        self._record_ingest(
-            trigger,
-            TreeChangeSet(kind="refresh"),
-            mode=mode,
-            detail=detail,
-            error=str(error or detail),
-        )
-
-    def _record_changes_failure(self, error: Any, notification: Any = None) -> None:
-        """记录一次增量同步失败。"""
-        detail = f"Kafka 通知 topic={self._kafka_settings.topic or '-'}"
-        channel = str((notification or {}).get("channel_id") or "") if isinstance(
-            notification, dict
-        ) else ""
-        if channel:
-            detail += f"，channel={channel[:8]}"
-        self._record_ingest(
-            "changes",
-            TreeChangeSet(kind="changes"),
-            mode="changes",
-            detail=detail,
-            error=str(error or "增量同步失败"),
-        )
 
     def _record_scheduler_run(self, result: str, error: str = "") -> None:
         """记录一次定时调度入口调用。"""
@@ -4009,6 +4015,15 @@ class GDriveTree(_PluginBase):
         archive_status = self.get_data("archive_status")
         archive_status = archive_status if isinstance(archive_status, dict) else {}
 
+        ingest = self._load_ingest_status()
+        if not ingest.get("recent_nodes"):
+            # 监控日志上线前入树的节点没有来源记录；用目录树最近入库节点兜底，
+            # 避免页面显示“暂无新增节点”却看不到任何实际文件。
+            fallback_nodes = self._latest_tree_nodes(20)
+            if fallback_nodes:
+                ingest["recent_nodes"] = fallback_nodes
+                ingest["fallback"] = True
+
         return {
             "enabled": bool(self._enabled),
             "source": {
@@ -4055,7 +4070,7 @@ class GDriveTree(_PluginBase):
                 "counts": self._archive_link_counts(),
                 "last_scan": archive_status,
             },
-            "ingest": self._load_ingest_status(),
+            "ingest": ingest,
             "actions": {
                 "archive": bool(self._archive_watch),
                 "webhook": bool(self._webhook_enabled),

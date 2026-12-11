@@ -51,15 +51,17 @@ pytest tests/v3/gdrivetree/test_telemetry.py -q
 
 - [ ] 新增 `_record_ingest(trigger, change, *, mode, duration=0.0, detail="", error="")`：
   - 锁内读取/追加/裁剪/保存 `ingest_status`。
-  - `events` 始终追加；`recent_added` 仅在 `mode in {"incremental", "changes", "archive"}` 且无错误时追加 `change.added`。
+  - 0 新增/0 更新/0 删除且无全量计数时直接返回，不写事件。
+  - `recent_nodes` 仅在 `mode in {"incremental", "changes", "archive"}` 且无错误时追加新增/更新/删除节点（动作分别为 added/updated/removed），单事件合计最多 50 条。
   - `replace` 模式不追加节点，`added=change.node_count_hint`。
 - [ ] `_save_snapshot()` 成功路径记录事件：
   - `mode = "incremental" if self._incremental_write else "replace"`
   - `detail`：手动/定时/回退的说明。
-- [ ] `_run_refresh()` 失败/取消分支记录事件（计数 0、带 error）。
-- [ ] `_run_changes_ingest()` 成功记录 `trigger="changes"`，detail 带 topic 与 channel 前缀；失败记录 error 事件。
+- [ ] `_run_refresh()` 失败/取消只更新 `tree_meta.error`，不写入 `ingest_status`。
+- [ ] `_run_changes_ingest()` 有变更时记录 `trigger="changes"`，detail 带 topic 与 channel 前缀；空变更不写事件，失败只更新游标错误。
 - [ ] `_upsert_nodes(nodes, *, detail="")` 记录 `trigger="archive"`；更新 `scan_archive()` 与 `_handle_event_target()` 的调用。
 - [ ] `api_clear()` 记录 `trigger="clear"` 事件。
+- [ ] 新增 `_latest_tree_nodes(limit=20)`：`recent_nodes` 为空时按 `created_at desc` 回退查询，`trigger=history`、`action=existing`。
 
 ### 2.4 STRM 状态
 
@@ -146,7 +148,7 @@ pytest tests/v3/gdrivetree/test_plugin_runtime.py -q
 - [ ] 更新 `tests/v3/gdrivetree/test_plugin_runtime.py`：
   - 将 monkeypatch 的 `start_refresh` lambda 改为接受 `trigger="manual"`。
   - 新增：手动/定时/回退触发来源。
-  - 新增：失败刷新写 error 事件。
+  - 新增：失败刷新不写入入树事件，`meta.error` 可见。
   - 新增：STRM 开启/关闭时 `strm_status` 写入差异。
   - 新增：归档 `_upsert_nodes(detail=...)` 事件。
   - 新增：Kafka 变更事件。

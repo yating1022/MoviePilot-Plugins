@@ -1939,6 +1939,7 @@ class _FakeIngestClient:
 
     captured: Dict[str, Any] = {}
     error: Optional[BaseException] = None
+    changes: List[Dict[str, Any]] = []
 
     def __init__(self, **kwargs: Any) -> None:
         pass
@@ -1950,7 +1951,7 @@ class _FakeIngestClient:
         type(self).captured["stop_event"] = kwargs.get("stop_event")
         if type(self).error is not None:
             raise type(self).error
-        return [], "next-token"
+        return list(type(self).changes), "next-token"
 
     def close(self) -> None:
         pass
@@ -1981,6 +1982,11 @@ def test_changes_ingest_runs_after_init(
     assert stop_event is not None and stop_event.is_set() is False
     cursor = instance.get_data(plugin_module.CHANGES_CURSOR_KEY)
     assert cursor["page_token"] == "next-token"
+    # 空 changes.list 不产生入树事件，只在 Kafka/增量同步状态里更新。
+    assert all(
+        event["trigger"] != "changes"
+        for event in _ingest_events(instance, plugin_module)
+    )
 
 
 def test_changes_ingest_pagination_overrun_falls_back(
@@ -2078,8 +2084,9 @@ def test_manual_refresh_records_ingest_event(
     assert events[0]["trigger_label"] == "手动刷新"
     assert events[0]["added"] >= 1
     status = instance.get_data(plugin_module.INGEST_STATUS_KEY)
-    assert status["recent_added"]
-    assert status["recent_added"][0]["trigger"] == "manual"
+    assert status["recent_nodes"]
+    assert status["recent_nodes"][0]["trigger"] == "manual"
+    assert status["recent_nodes"][0]["action"] == "added"
 
 
 def test_scheduler_records_trigger_and_status(
@@ -2102,10 +2109,10 @@ def test_scheduler_records_trigger_and_status(
     assert events[0]["trigger_label"] == "定时刷新"
 
 
-def test_failed_refresh_records_error_event(
+def test_failed_refresh_does_not_record_ingest_event(
     plugin_module: Any, monkeypatch: Any
 ) -> None:
-    """刷新失败也写入事件，便于页面说明原因。"""
+    """刷新失败只落 meta.error，不占用最新入树事件。"""
     instance = _new_plugin(plugin_module)
     _FakeClient.fail = True
     _FakeClient.error = plugin_module.GDriveTreeError("network down")
@@ -2115,10 +2122,10 @@ def test_failed_refresh_records_error_event(
     monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeClient)
     assert instance.start_refresh(trigger="manual") is True
     instance._thread.join(timeout=5)
-    events = _ingest_events(instance, plugin_module)
-    assert events[0]["error"] == "network down"
-    assert events[0]["added"] == 0
-    assert events[0]["trigger"] == "manual"
+    assert _ingest_events(instance, plugin_module) == []
+    meta = instance._load_meta()
+    assert meta["status"] == "failed"
+    assert meta["error"] == "network down"
 
 
 def test_strm_notify_status_is_saved(plugin_module: Any) -> None:
@@ -2164,12 +2171,21 @@ def test_changes_ingest_records_event(
     _save(plugin_module, instance)
     instance.save_data(plugin_module.CHANGES_CURSOR_KEY, {"page_token": "t0"})
     _FakeIngestClient.error = None
+    _FakeIngestClient.changes = [
+        _change("f2", name="b.mkv", parents=["d1"], size="20"),
+    ]
     monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeIngestClient)
-    assert instance._run_changes_ingest({"channel_id": "channel-123456"}) is True
+    try:
+        assert instance._run_changes_ingest({"channel_id": "channel-123456"}) is True
+    finally:
+        _FakeIngestClient.changes = []
     events = _ingest_events(instance, plugin_module)
     assert events[0]["trigger"] == "changes"
     assert "topic=" in events[0]["detail"]
     assert "channel=channel-" in events[0]["detail"]
+    status = instance.get_data(plugin_module.INGEST_STATUS_KEY)
+    assert status["recent_nodes"][0]["path"] == "/Movies/b.mkv"
+    assert status["recent_nodes"][0]["action"] == "added"
 
 
 def test_clear_records_event(plugin_module: Any) -> None:
@@ -2180,6 +2196,21 @@ def test_clear_records_event(plugin_module: Any) -> None:
     events = _ingest_events(instance, plugin_module)
     assert events[0]["trigger"] == "clear"
     assert events[0]["removed"] == 3
+
+
+def test_dashboard_falls_back_to_latest_tree_nodes(plugin_module: Any) -> None:
+    """监控日志为空时用目录树最近入库节点兜底，不再显示“暂无”。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    instance.save_data(plugin_module.INGEST_STATUS_KEY, {})
+    snapshot = instance._dashboard_snapshot()
+    ingest = snapshot["ingest"]
+    assert ingest.get("fallback") is True
+    assert ingest["recent_nodes"]
+    node = ingest["recent_nodes"][0]
+    assert node["trigger_label"] == "未记录来源"
+    assert node["action_label"] == "已在树中"
+    assert node["path"]
 
 
 def _collect_page(node: Any, components: List[str], texts: List[str]) -> None:
