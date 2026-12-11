@@ -39,6 +39,7 @@ from .changes_ingest import (
     rewrite_subtree_path,
     subtree_prefix,
 )
+from .dashboard import build_dashboard
 from .errors import (
     GDriveTreeAuthError,
     GDriveTreeCancelled,
@@ -63,6 +64,22 @@ from .tree_builder import (
     _parse_time,
     build_tree,
     normalize_root_path,
+)
+from .telemetry import (
+    INGEST_STATUS_KEY,
+    SCHEDULER_STATUS_KEY,
+    STRM_STATUS_KEY,
+    append_ingest_event,
+    append_recent_nodes,
+    build_strm_status,
+    empty_ingest_status,
+    estimate_next_run,
+    is_scheduler_stale,
+    merge_scheduler_run,
+    now_text,
+    parse_ingest_status,
+    parse_scheduler_status,
+    parse_strm_status,
 )
 from .tree_events import (
     TreeChangeSet,
@@ -363,7 +380,7 @@ class GDriveTree(_PluginBase):
         "复用 Google Drive 存储插件的授权配置，一次性拉取文件元数据并在本地建树，"
         "把指定根目录的目录树持久化到插件自有数据库，支持手动和定时刷新。"
     )
-    plugin_version = "1.3.3"
+    plugin_version = "1.4.0"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "gdrivetree_"
@@ -399,6 +416,8 @@ class GDriveTree(_PluginBase):
         self._stop_event = threading.Event()
         self._refresh_lock = threading.Lock()
         self._archive_lock = threading.Lock()
+        self._telemetry_lock = threading.Lock()
+        self._scheduler_registered_at: Optional[datetime] = None
         self._thread: Optional[threading.Thread] = None
         self._archive_thread: Optional[threading.Thread] = None
         self._client: Optional[GDriveTreeClient] = None
@@ -432,6 +451,7 @@ class GDriveTree(_PluginBase):
         self._kafka_enabled = bool(cfg["kafka_enabled"])
         self._kafka_settings = normalize_kafka_settings(cfg)
         self._page = 1
+        self._scheduler_registered_at = None
         self._thread = None
         self._archive_thread = None
         if self._enabled:
@@ -1140,6 +1160,9 @@ class GDriveTree(_PluginBase):
             return []
         services: List[Dict[str, Any]] = []
         if self._auto_refresh:
+            # 只记录首次注册时间，避免宿主重复调用 get_service 时不断推后估算。
+            if self._scheduler_registered_at is None:
+                self._scheduler_registered_at = datetime.now()
             services.append({
                 "id": "GDriveTree",
                 "name": "Google Drive 目录树（定时刷新）",
@@ -1178,14 +1201,20 @@ class GDriveTree(_PluginBase):
         return services
 
     def refresh_from_scheduler(self) -> None:
-        """调度器入口：只启动后台刷新，立即返回。"""
+        """调度器入口：只启动后台刷新，立即返回，并记录调度结果。"""
         if not self._enabled:
             return
         try:
-            if not self.start_refresh():
-                logger.info("【GDriveTree】定时刷新跳过：已有刷新任务在运行")
-        except Exception:
+            started = self.start_refresh(trigger="scheduler")
+        except Exception as err:
             logger.exception("【GDriveTree】启动定时刷新失败")
+            self._record_scheduler_run("error", error=str(err))
+            return
+        if started:
+            self._record_scheduler_run("started")
+        else:
+            logger.info("【GDriveTree】定时刷新跳过：已有刷新任务在运行")
+            self._record_scheduler_run("busy")
 
     # ------------------------------------------------------------------
     # Webhook 订阅
@@ -1587,6 +1616,13 @@ class GDriveTree(_PluginBase):
             change_set = change_from_nodes(
                 "changes", added=added, updated=updated, removed=removed,
             )
+            detail = f"Kafka 通知 topic={self._kafka_settings.topic or '-'}"
+            channel = str((notification or {}).get("channel_id") or "")
+            if channel:
+                detail += f"，channel={channel[:8]}"
+            self._record_ingest(
+                "changes", change_set, mode="changes", detail=detail,
+            )
             if change_set.full or change_set.node_count:
                 self._publish_tree_change(change_set)
             logger.info(
@@ -1621,10 +1657,12 @@ class GDriveTree(_PluginBase):
                 return False
             self._save_changes_cursor(merge_cursor(cursor, error=str(err)))
             logger.warning(f"【GDriveTree】增量同步失败：{err}")
+            self._record_changes_failure(err, notification)
             return False
         except Exception as err:
             logger.exception("【GDriveTree】增量同步出现未预期错误")
             self._save_changes_cursor(merge_cursor(cursor, error=str(err)))
+            self._record_changes_failure(err, notification)
             return False
         finally:
             if client is not None:
@@ -1638,7 +1676,7 @@ class GDriveTree(_PluginBase):
                 pass
             if fallback_reason and not stop_event.is_set():
                 try:
-                    self.start_refresh()
+                    self.start_refresh(trigger="fallback")
                 except Exception:
                     logger.exception("【GDriveTree】启动回退全量刷新失败")
 
@@ -1978,10 +2016,11 @@ class GDriveTree(_PluginBase):
     # ------------------------------------------------------------------
     # 刷新编排
     # ------------------------------------------------------------------
-    def start_refresh(self) -> bool:
+    def start_refresh(self, trigger: str = "manual") -> bool:
         """
         启动后台刷新线程。
 
+        :param trigger: 触发来源（manual/scheduler/fallback），用于监控日志
         :return: True 已启动；False 已有刷新任务
         """
         if not self._enabled:
@@ -2001,7 +2040,7 @@ class GDriveTree(_PluginBase):
             )
             thread = threading.Thread(
                 target=contextvars.copy_context().run,
-                args=(self._run_refresh, event, self._refresh_lock),
+                args=(self._run_refresh, event, self._refresh_lock, trigger),
                 name="GDriveTree-refresh",
                 daemon=True,
             )
@@ -2015,7 +2054,12 @@ class GDriveTree(_PluginBase):
                 pass
             raise
 
-    def _run_refresh(self, stop_event: threading.Event, lock: threading.Lock) -> None:
+    def _run_refresh(
+        self,
+        stop_event: threading.Event,
+        lock: threading.Lock,
+        trigger: str = "manual",
+    ) -> None:
         """刷新线程主体；成功替换节点，失败保留旧数据。"""
         started = time.monotonic()
         cursor_token = ""
@@ -2076,7 +2120,9 @@ class GDriveTree(_PluginBase):
             if stop_event.is_set():
                 raise GDriveTreeCancelled("刷新已中止")
             duration = time.monotonic() - started
-            self._save_snapshot(nodes, stats, root, source, pages, duration)
+            self._save_snapshot(
+                nodes, stats, root, source, pages, duration, trigger=trigger,
+            )
             if cursor_token:
                 self._save_changes_cursor(merge_cursor(
                     self._load_changes_cursor(),
@@ -2091,18 +2137,23 @@ class GDriveTree(_PluginBase):
         except GDriveTreeCancelled as err:
             logger.info(f"【GDriveTree】刷新已中止：{err}")
             self._safe_failed("cancelled", str(err))
+            self._record_ingest_failure(trigger, "cancelled", str(err))
         except GDriveTreeAuthError as err:
             logger.warning(f"【GDriveTree】授权失败：{err}")
             self._safe_failed("failed", str(err))
+            self._record_ingest_failure(trigger, "failed", str(err))
         except GDriveTreeError as err:
             logger.warning(f"【GDriveTree】刷新失败：{err}")
             self._safe_failed("failed", str(err))
+            self._record_ingest_failure(trigger, "failed", str(err))
         except Exception as err:  # pragma: no cover - 兜底
             logger.exception("【GDriveTree】刷新出现未预期错误")
             if stop_event.is_set():
                 self._safe_failed("cancelled", "刷新已中止")
+                self._record_ingest_failure(trigger, "cancelled", "刷新已中止")
             else:
                 self._safe_failed("failed", f"未预期错误：{err}")
+                self._record_ingest_failure(trigger, "failed", f"未预期错误：{err}")
         finally:
             try:
                 lock.release()
@@ -2231,7 +2282,8 @@ class GDriveTree(_PluginBase):
             nodes = self._resolve_archive_nodes(
                 client, root, source, file_id=file_id, path=path
             )
-            self._upsert_nodes(nodes)
+            archive_detail = f"整理完成事件 → {path or file_id}"
+            self._upsert_nodes(nodes, detail=archive_detail)
             self._link_update(
                 history_id, path, storage, file_id, "done", len(nodes), ""
             )
@@ -2240,7 +2292,9 @@ class GDriveTree(_PluginBase):
                 f"【GDriveTree】归档事件已入树：{path or file_id}，节点={len(nodes)}"
             )
         except GDriveTreePartialError as err:
-            self._upsert_nodes(err.nodes)
+            self._upsert_nodes(
+                err.nodes, detail=f"整理完成事件 → {path or file_id}（部分补齐）",
+            )
             logger.warning(
                 f"【GDriveTree】归档事件未完成：{path or file_id} - {err}"
                 f"（已补建 {len(err.nodes)} 个上层目录）"
@@ -2317,9 +2371,12 @@ class GDriveTree(_PluginBase):
                     continue
                 if result["processed"] >= ARCHIVE_SCAN_LIMIT:
                     break
+                archive_detail = (
+                    f"归档记录 #{record.history_id} → {record.dest or '-'}"
+                )
                 try:
                     nodes = self._nodes_for_archive_record(client, root, source, record)
-                    self._upsert_nodes(nodes)
+                    self._upsert_nodes(nodes, detail=archive_detail)
                     self._link_update(
                         record.history_id,
                         record.dest,
@@ -2334,7 +2391,9 @@ class GDriveTree(_PluginBase):
                     # 目标文件确实不在云端（常见于宿主伪造成交的整理记录）：
                     # 已确认存在的上层目录照样入树，记录仍标失败便于排查。
                     result["failed"] += 1
-                    self._upsert_nodes(err.nodes)
+                    self._upsert_nodes(
+                        err.nodes, detail=f"{archive_detail}（部分补齐）",
+                    )
                     logger.warning(
                         f"【GDriveTree】归档记录 {record.history_id} 入树未完成：{err}"
                         f"（已补建 {len(err.nodes)} 个上层目录）"
@@ -2806,7 +2865,10 @@ class GDriveTree(_PluginBase):
         return None
 
     def _upsert_nodes(
-        self, nodes: List[TreeNodeData]
+        self,
+        nodes: List[TreeNodeData],
+        *,
+        detail: str = "",
     ) -> Tuple[List[TreeNodeData], List[TreeNodeData]]:
         """按 file_id 增量写入节点，不删除其它节点；提交后通知 STRM 插件。"""
         if not nodes:
@@ -2836,9 +2898,11 @@ class GDriveTree(_PluginBase):
             session.commit()
         if added or updated:
             self._log_tree_debug("archive", added=added, updated=updated)
-            self._publish_tree_change(
-                change_from_nodes("archive", added=added, updated=updated)
+            change = change_from_nodes("archive", added=added, updated=updated)
+            self._record_ingest(
+                "archive", change, mode="archive", detail=detail,
             )
+            self._publish_tree_change(change)
         return added, updated
 
     def _link_update(
@@ -3046,6 +3110,156 @@ class GDriveTree(_PluginBase):
                 f"【GDriveTree】{scope} 明细其余 {total - shown} 条已省略"
             )
 
+    def _load_ingest_status(self) -> Dict[str, Any]:
+        """读取入树监控日志；失败时返回空状态。"""
+        try:
+            return parse_ingest_status(self.get_data(INGEST_STATUS_KEY))
+        except Exception:
+            logger.debug("【GDriveTree】读取入树监控日志失败", exc_info=True)
+            return empty_ingest_status()
+
+    def _load_strm_status(self) -> Dict[str, Any]:
+        """读取 STRM 通知状态；失败时返回空状态。"""
+        try:
+            return parse_strm_status(self.get_data(STRM_STATUS_KEY))
+        except Exception:
+            logger.debug("【GDriveTree】读取 STRM 通知状态失败", exc_info=True)
+            return parse_strm_status(None)
+
+    def _load_scheduler_status(self) -> Dict[str, Any]:
+        """读取定时调度状态；失败时返回空状态。"""
+        try:
+            return parse_scheduler_status(self.get_data(SCHEDULER_STATUS_KEY))
+        except Exception:
+            logger.debug("【GDriveTree】读取调度状态失败", exc_info=True)
+            return parse_scheduler_status(None)
+
+    def _record_ingest(
+        self,
+        trigger: str,
+        change: TreeChangeSet,
+        *,
+        mode: str,
+        duration: float = 0.0,
+        detail: str = "",
+        error: str = "",
+    ) -> None:
+        """把一次入树写入有界日志；失败不影响主流程。"""
+        stamp = now_text()
+        try:
+            with self._telemetry_lock:
+                status = self._load_ingest_status()
+                added = len(change.added)
+                updated = len(change.updated)
+                removed = len(change.removed)
+                node_count = int(change.node_count or 0)
+                if mode == "replace":
+                    added = node_count
+                elif mode == "clear":
+                    removed = node_count
+                status = append_ingest_event(
+                    status,
+                    trigger=trigger,
+                    mode=mode,
+                    kind=str(change.kind or ""),
+                    added=added,
+                    updated=updated,
+                    removed=removed,
+                    full=bool(change.full),
+                    node_count=node_count,
+                    duration_seconds=duration,
+                    detail=detail,
+                    error=error,
+                    time_text=stamp,
+                )
+                if (
+                    not error
+                    and mode in {"incremental", "changes", "archive"}
+                    and change.added
+                ):
+                    status = append_recent_nodes(
+                        status,
+                        change.added,
+                        trigger=trigger,
+                        mode=mode,
+                        detail=detail,
+                        time_text=stamp,
+                    )
+                self.save_data(INGEST_STATUS_KEY, status)
+        except Exception:
+            logger.debug("【GDriveTree】保存入树监控日志失败", exc_info=True)
+
+    def _record_ingest_failure(self, trigger: str, status: str, error: Any) -> None:
+        """记录一次失败/中止的刷新，便于页面看到原因。"""
+        mode = "incremental" if self._incremental_write else "replace"
+        detail = "刷新已中止" if status == "cancelled" else "刷新失败"
+        self._record_ingest(
+            trigger,
+            TreeChangeSet(kind="refresh"),
+            mode=mode,
+            detail=detail,
+            error=str(error or detail),
+        )
+
+    def _record_changes_failure(self, error: Any, notification: Any = None) -> None:
+        """记录一次增量同步失败。"""
+        detail = f"Kafka 通知 topic={self._kafka_settings.topic or '-'}"
+        channel = str((notification or {}).get("channel_id") or "") if isinstance(
+            notification, dict
+        ) else ""
+        if channel:
+            detail += f"，channel={channel[:8]}"
+        self._record_ingest(
+            "changes",
+            TreeChangeSet(kind="changes"),
+            mode="changes",
+            detail=detail,
+            error=str(error or "增量同步失败"),
+        )
+
+    def _record_scheduler_run(self, result: str, error: str = "") -> None:
+        """记录一次定时调度入口调用。"""
+        try:
+            with self._telemetry_lock:
+                status = self._load_scheduler_status()
+                registered = (
+                    self._scheduler_registered_at.strftime("%Y-%m-%d %H:%M:%S")
+                    if self._scheduler_registered_at
+                    else ""
+                )
+                status = merge_scheduler_run(
+                    status,
+                    result=result,
+                    error=error,
+                    time_text=now_text(),
+                    registered_at=registered,
+                )
+                self.save_data(SCHEDULER_STATUS_KEY, status)
+        except Exception:
+            logger.debug("【GDriveTree】保存调度状态失败", exc_info=True)
+
+    def _save_strm_status(
+        self,
+        change: TreeChangeSet,
+        target: str,
+        *,
+        ok: bool,
+        error: str = "",
+    ) -> None:
+        """保存最近一次 STRM 通知结果。"""
+        try:
+            with self._telemetry_lock:
+                status = build_strm_status(
+                    change,
+                    target=target,
+                    ok=ok,
+                    error=error,
+                    time_text=now_text(),
+                )
+                self.save_data(STRM_STATUS_KEY, status)
+        except Exception:
+            logger.debug("【GDriveTree】保存 STRM 通知状态失败", exc_info=True)
+
     def _publish_tree_change(self, change: TreeChangeSet) -> None:
         """把目录树变化定向通知 STRM 插件；通知失败不影响刷新。"""
         if not self._enabled:
@@ -3065,8 +3279,10 @@ class GDriveTree(_PluginBase):
                 f"更新={len(change.updated)}，删除={len(change.removed)}，"
                 f"full={change.full}，节点数={change.node_count}"
             )
-        except Exception:
+            self._save_strm_status(change, target, ok=True)
+        except Exception as err:
             logger.warning("【GDriveTree】发送目录树变化事件失败", exc_info=True)
+            self._save_strm_status(change, target, ok=False, error=str(err))
 
     def _save_snapshot(
         self,
@@ -3076,10 +3292,12 @@ class GDriveTree(_PluginBase):
         source: Dict[str, str],
         pages: int,
         duration: float,
+        trigger: str = "manual",
     ) -> TreeChangeSet:
         """按配置选择整体替换或按 file_id 增量写库，并在提交后发布变化事件。"""
         now = datetime.now()
         rows = [self._node_values(node, now) for node in nodes]
+        mode = "incremental" if self._incremental_write else "replace"
         if self._incremental_write:
             change = self._save_snapshot_incremental(
                 nodes, rows, stats, root, source, pages, duration, now
@@ -3090,6 +3308,16 @@ class GDriveTree(_PluginBase):
             )
             # 全量替换成功后再输出明细，避免失败时误报已入树。
             self._log_tree_debug("refresh-full", added=nodes)
+        detail = {
+            "manual": "详情页点击「立即刷新」",
+            "scheduler": f"定时调度触发（间隔 {self._interval_hours} 小时）",
+            "fallback": "增量同步回退全量刷新",
+        }.get(trigger, f"刷新触发：{trigger}")
+        if mode == "replace":
+            detail += "；全量重建，不记录逐条新增"
+        self._record_ingest(
+            trigger, change, mode=mode, duration=duration, detail=detail,
+        )
         if change.full or change.node_count:
             self._publish_tree_change(change)
         else:
@@ -3489,7 +3717,7 @@ class GDriveTree(_PluginBase):
     def api_refresh(self) -> Dict[str, Any]:
         """启动后台刷新。"""
         try:
-            started = self.start_refresh()
+            started = self.start_refresh(trigger="manual")
         except Exception as err:
             logger.exception("【GDriveTree】启动刷新失败")
             return {"success": False, "message": f"启动刷新失败：{err}", "data": None}
@@ -3584,7 +3812,11 @@ class GDriveTree(_PluginBase):
             logger.exception("【GDriveTree】清空目录树失败")
             return {"success": False, "message": "清空失败，请查看日志", "data": None}
         self._page = 1
-        self._publish_tree_change(full_signal("clear", deleted))
+        change = full_signal("clear", deleted)
+        self._record_ingest(
+            "clear", change, mode="clear", detail=f"清空 {deleted} 条节点",
+        )
+        self._publish_tree_change(change)
         logger.info(f"【GDriveTree】已清空目录树节点：{deleted} 条")
         return {"success": True, "message": f"已清空 {deleted} 条节点", "data": {"deleted": deleted}}
 
@@ -3678,244 +3910,157 @@ class GDriveTree(_PluginBase):
     # 页面
     # ------------------------------------------------------------------
     def get_page(self) -> Optional[List[dict]]:
-        """返回状态、统计、按钮和节点分页表格。"""
-        contents: List[dict] = []
-        if not self._enabled:
-            contents.append(self._alert("warning", "插件未启用，以下为最近一次状态。"))
-
-        configured, detail = self._source_status()
-        contents.append(self._alert(
-            "success" if configured else "error",
-            f"源配置（{self._source_plugin_id}）："
-            f"{'可用，' + detail if configured else '不可用，' + detail}。",
-        ))
-
-        meta = self._load_meta()
-        status = meta.get("status") or "idle"
-        status_text = {
-            "idle": "空闲",
-            "running": "刷新中",
-            "success": "成功",
-            "failed": "失败",
-            "cancelled": "已中止",
-        }.get(status, status)
-        stats_text = (
-            f"状态：{status_text}；"
-            f"最后成功：{_format_datetime(meta.get('last_success_at'))}；"
-            f"节点 {int(meta.get('node_count') or 0)}"
-            f"（目录 {int(meta.get('dir_count') or 0)}，"
-            f"文件 {int(meta.get('file_count') or 0)}）；"
-            f"总大小 {_format_size(meta.get('total_size'))}；"
-            f"最大深度 {int(meta.get('max_depth') or 0)}；"
-            f"页数 {int(meta.get('page_count') or 0)}；"
-            f"耗时 {float(meta.get('duration_seconds') or 0):.1f}s。"
-        )
-        contents.append(self._alert("info", stats_text))
-
-        if self._archive_watch:
-            counts = self._archive_link_counts()
-            last_scan = self.get_data("archive_status")
-            last_scan = last_scan if isinstance(last_scan, dict) else {}
-            archive_text = (
-                f"归档增量：已处理 {counts['done']}，失败 {counts['failed']}，"
-                f"待处理 {counts['pending']}；最近扫描 "
-                f"{last_scan.get('time') or '-'}：扫描 {last_scan.get('scanned', 0)}，"
-                f"新增 {last_scan.get('processed', 0)}，"
-                f"失败 {last_scan.get('failed', 0)}。"
+        """返回监控仪表盘。"""
+        try:
+            warning = self._page_alert()
+            snapshot = self._dashboard_snapshot()
+            content = ([warning] if warning else []) + build_dashboard(
+                snapshot, f"plugin/{self.__class__.__name__}"
             )
-        else:
-            archive_text = "归档增量：未开启。"
-        contents.append(self._alert("info", archive_text))
-
-        if self._webhook_enabled:
-            summary = state_summary(
-                self._load_webhook_state(),
-                int(time.time() * 1000),
-            )
-            if summary["last_error"]:
-                contents.append(self._alert(
-                    "warning",
-                    f"Webhook：最近错误 {summary['last_error']}；"
-                    f"渠道 {summary['channel_id'] or '-'}；"
-                    f"到期 {summary['expires_at'] or '-'}。",
-                ))
-            elif summary["has_channel"]:
-                contents.append(self._alert(
-                    "info",
-                    f"Webhook：渠道 {summary['channel_id']}，"
-                    f"到期 {summary['expires_at']}，"
-                    f"剩余 {summary['remaining_seconds']}s，"
-                    f"pageToken "
-                    f"{'已保存' if summary['page_token_present'] else '缺失'}。",
-                ))
-            else:
-                contents.append(self._alert(
-                    "warning", "Webhook：尚未建立订阅。",
-                ))
-
-        if self._kafka_enabled:
-            runtime = self._kafka_runtime
-            if runtime is not None:
-                kafka_status = runtime.snapshot()
-            else:
-                raw_status = self.get_data(KAFKA_STATUS_KEY)
-                kafka_status = (
-                    raw_status if isinstance(raw_status, dict) else {}
-                )
-            if kafka_status.get("last_error"):
-                contents.append(self._alert(
-                    "warning",
-                    "Kafka："
-                    f"{kafka_status.get('last_error')}；"
-                    f"已处理 {kafka_status.get('processed', 0)}，"
-                    f"跳过 {kafka_status.get('skipped', 0)}。",
-                ))
-            else:
-                contents.append(self._alert(
-                    "info",
-                    "Kafka："
-                    f"{'已连接' if kafka_status.get('connected') else '未连接'}；"
-                    f"后端 {kafka_status.get('backend') or '-'}；"
-                    f"已处理 {kafka_status.get('processed', 0)}，"
-                    f"跳过 {kafka_status.get('skipped', 0)}；"
-                    f"最近触发 {kafka_status.get('last_trigger_at') or '-'}。",
-                ))
-            cursor = self._load_changes_cursor()
-            if cursor.get("last_error"):
-                contents.append(self._alert(
-                    "warning",
-                    f"增量同步：{cursor.get('last_error')}",
-                ))
-            elif cursor.get("page_token"):
-                contents.append(self._alert(
-                    "info",
-                    "增量同步：游标已保存；"
-                    f"最近同步 {cursor.get('last_sync_at') or '-'}；"
-                    f"最近变更 {int(cursor.get('last_change_count') or 0)} 条。",
-                ))
-            elif self._load_webhook_state().get("page_token"):
-                contents.append(self._alert(
-                    "info",
-                    "增量同步：订阅游标已保存，等待首个 Kafka 通知触发拉取。",
-                ))
-            else:
-                contents.append(self._alert(
-                    "warning", "增量同步：尚未建立游标。",
-                ))
-
-        if meta.get("root_file_id"):
-            contents.append(self._alert(
-                "info",
-                f"根节点：{meta.get('root_name') or '-'}"
-                f"（ID {meta.get('root_file_id')}）；"
-                f"抓取范围 {meta.get('corpora') or '-'}"
-                f"{'，共享盘 ' + str(meta.get('drive_id')) if meta.get('drive_id') else ''}；"
-                f"虚拟根路径 {meta.get('root_path') or '/'}。",
-            ))
-        if meta.get("error"):
-            contents.append(self._alert(
-                "error",
-                f"最近错误（{_format_datetime(meta.get('last_finished_at'))}）："
-                f"{meta.get('error')}",
-            ))
-
-        page, pages, total, items = self._page_nodes(self._page)
-        self._page = page
-        buttons: List[dict] = [
-            self._page_button("立即刷新", "mdi-refresh", "/refresh"),
-            self._page_button("刷新状态", "mdi-sync", "/status"),
-            self._page_button("扫描归档", "mdi-history", "/archive/scan"),
-            self._page_button("清空数据", "mdi-delete-sweep", "/clear"),
-        ]
-        if self._webhook_enabled:
-            buttons.append(
-                self._page_button(
-                    "重建 Webhook", "mdi-webhook", "/webhook/resubscribe",
-                )
-            )
-        contents.append({
-            "component": "div",
-            "props": {"class": "d-flex flex-wrap ga-2 mb-3 flex-shrink-0"},
-            "content": buttons,
-        })
-
-        if items:
-            headers = ["路径", "类型", "大小", "修改时间", "ID"]
-            ths = [{"component": "th", "text": header} for header in headers]
-            rows = []
-            for item in items:
-                rows.append({
-                    "component": "tr",
-                    "content": [
-                        self._text_cell(item.get("path") or "-"),
-                        self._type_cell(bool(item.get("is_dir"))),
-                        self._text_cell(item.get("size_text") or "-"),
-                        self._text_cell(item.get("modified_time") or "-"),
-                        self._text_cell(item.get("file_id") or "-", title=item.get("file_id")),
-                    ],
-                })
-            contents.append({
-                "component": "div",
-                "props": {"class": "flex-grow-1", "style": "min-height: 0; overflow: auto;"},
-                "content": [{
-                    "component": "VTable",
-                    "props": {"density": "compact", "hover": True},
-                    "content": [
-                        {
-                            "component": "thead",
-                            "props": {
-                                "style": (
-                                    "position: sticky; top: 0; z-index: 1; "
-                                    "background: rgb(var(--v-theme-surface));"
-                                ),
-                            },
-                            "content": [{"component": "tr", "content": ths}],
-                        },
-                        {"component": "tbody", "content": rows},
-                    ],
-                }],
-            })
-        else:
-            contents.append({
-                "component": "div",
+        except Exception as err:
+            logger.exception("【GDriveTree】渲染详情页失败")
+            content = [{
+                "component": "VAlert",
                 "props": {
-                    "class": "flex-grow-1 d-flex align-center justify-center",
-                    "style": "min-height: 0;",
+                    "type": "error",
+                    "variant": "tonal",
+                    "class": "mb-3",
+                    "text": f"详情页渲染失败：{err}",
                 },
-                "content": [self._alert("info", "暂无节点数据，点击“立即刷新”生成目录树。")],
-            })
-
-        contents.append({
-            "component": "div",
-            "props": {"class": "d-flex align-center justify-center ga-2 mt-2 flex-shrink-0"},
-            "content": [
-                self._page_button(
-                    "上一页", "mdi-chevron-left", "/nodes/page",
-                    {"page": self._page - 1}, disabled=self._page <= 1,
-                ),
-                {
-                    "component": "span",
-                    "props": {"class": "text-body-2"},
-                    "text": f"第 {self._page} / {pages} 页（共 {total} 条）",
-                },
-                self._page_button(
-                    "下一页", "mdi-chevron-right", "/nodes/page",
-                    {"page": self._page + 1}, disabled=self._page >= pages,
-                ),
-            ],
-        })
-
+            }]
         return [{
             "component": "div",
             "props": {
-                "class": "d-flex flex-column",
                 "style": (
-                    "height: 72vh; min-height: 520px; max-height: 800px; "
+                    "max-height: 72vh; min-height: 480px; overflow: auto; "
                     "padding-bottom: 84px; box-sizing: border-box;"
                 ),
             },
-            "content": contents,
+            "content": content,
         }]
+
+    def _page_alert(self) -> Optional[dict]:
+        """只在真实异常时返回一条紧凑告警。"""
+        reasons: List[str] = []
+        level = "warning"
+        if not self._enabled:
+            reasons.append("插件未启用，以下为最近一次状态")
+        configured, detail = self._source_status()
+        if not configured:
+            reasons.append(f"源配置不可用：{detail}")
+            level = "error"
+        meta = self._load_meta()
+        if meta.get("error"):
+            reasons.append(
+                f"最近刷新失败（{_format_datetime(meta.get('last_finished_at'))}）："
+                f"{meta.get('error')}"
+            )
+            level = "error"
+        if not reasons:
+            return None
+        return {
+            "component": "VAlert",
+            "props": {
+                "type": level,
+                "variant": "tonal",
+                "class": "mb-3",
+                "style": "flex: 0 0 auto;",
+                "text": "；".join(reasons) + "。",
+            },
+        }
+
+    def _dashboard_snapshot(self) -> Dict[str, Any]:
+        """组装仪表盘需要的全部状态；单项失败降级为空状态。"""
+        meta = self._load_meta()
+        configured, detail = self._source_status()
+        scheduler_status = self._load_scheduler_status()
+        interval_seconds = max(3600, self._interval_hours * 3600)
+        registered_at = self._scheduler_registered_at
+        next_run = estimate_next_run(
+            scheduler_status.get("last_attempt_at"),
+            registered_at,
+            interval_seconds,
+        )
+        stale = is_scheduler_stale(
+            scheduler_status.get("last_attempt_at"),
+            registered_at,
+            interval_seconds,
+            enabled=bool(self._enabled and self._auto_refresh),
+            running=str(meta.get("status") or "") == "running",
+        )
+
+        webhook_state = state_summary(
+            self._load_webhook_state(),
+            int(time.time() * 1000),
+        )
+        kafka_status: Dict[str, Any] = {}
+        runtime_alive = False
+        runtime = self._kafka_runtime
+        if runtime is not None:
+            runtime_alive = bool(runtime.is_alive())
+            try:
+                kafka_status = dict(runtime.snapshot() or {})
+            except Exception:
+                logger.debug("【GDriveTree】读取 Kafka 快照失败", exc_info=True)
+        if not kafka_status:
+            raw = self.get_data(KAFKA_STATUS_KEY)
+            kafka_status = dict(raw) if isinstance(raw, dict) else {}
+
+        archive_status = self.get_data("archive_status")
+        archive_status = archive_status if isinstance(archive_status, dict) else {}
+
+        return {
+            "enabled": bool(self._enabled),
+            "source": {
+                "configured": configured,
+                "detail": detail,
+                "plugin_id": self._source_plugin_id,
+            },
+            "meta": self._meta_summary(meta),
+            "scheduler": {
+                "enabled": bool(self._auto_refresh),
+                "interval_hours": self._interval_hours,
+                "status": scheduler_status,
+                "registered_at": (
+                    self._scheduler_registered_at.strftime("%Y-%m-%d %H:%M:%S")
+                    if self._scheduler_registered_at
+                    else ""
+                ),
+                "next_run_at": next_run,
+                "stale": stale,
+            },
+            "strm": {
+                "enabled": bool(self._strm_notify),
+                "target": self._strm_plugin_id,
+                "status": self._load_strm_status(),
+            },
+            "webhook": {
+                "enabled": bool(self._webhook_enabled),
+                "expiration_seconds": self._webhook_settings.expiration_seconds,
+                "renew_before_seconds": self._webhook_settings.renew_before_seconds,
+                "check_interval_seconds": self._webhook_settings.check_interval_seconds,
+                "state": webhook_state,
+            },
+            "kafka": {
+                "enabled": bool(self._kafka_enabled),
+                "topic": self._kafka_settings.topic,
+                "status": kafka_status,
+                "config_error": self._kafka_settings.validation_error(),
+                "runtime_alive": runtime_alive,
+            },
+            "changes": {"status": self._load_changes_cursor()},
+            "archive": {
+                "enabled": bool(self._archive_watch),
+                "interval_minutes": self._archive_interval_minutes,
+                "counts": self._archive_link_counts(),
+                "last_scan": archive_status,
+            },
+            "ingest": self._load_ingest_status(),
+            "actions": {
+                "archive": bool(self._archive_watch),
+                "webhook": bool(self._webhook_enabled),
+            },
+        }
 
     @staticmethod
     def _meta_summary(meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -3938,77 +4083,4 @@ class GDriveTree(_PluginBase):
             "page_count": int(meta.get("page_count") or 0),
             "duration_seconds": float(meta.get("duration_seconds") or 0.0),
             "error": meta.get("error") or "",
-        }
-
-    @staticmethod
-    def _alert(level: str, text: str) -> dict:
-        """构建固定高度容器内不会被压扁的告警。"""
-        return {
-            "component": "VAlert",
-            "props": {
-                "type": level,
-                "variant": "tonal",
-                "class": "mb-3",
-                "style": "flex: 0 0 auto;",
-                "text": text,
-            },
-        }
-
-    def _page_button(
-        self,
-        text: str,
-        icon: str,
-        path: str,
-        params: Optional[Dict[str, Any]] = None,
-        disabled: bool = False,
-    ) -> dict:
-        """构建调用插件 API 的页面按钮。"""
-        return {
-            "component": "VBtn",
-            "props": {
-                "variant": "tonal",
-                "color": "primary",
-                "prepend-icon": icon,
-                "disabled": bool(disabled),
-            },
-            "text": text,
-            "events": {
-                "click": {
-                    "api": f"plugin/{self.__class__.__name__}{path}",
-                    "method": "post",
-                    "params": params or {},
-                },
-            },
-        }
-
-    @staticmethod
-    def _text_cell(text: Any, title: Any = None) -> dict:
-        """构建截断显示的表格单元格。"""
-        value = str(text or "-")
-        return {
-            "component": "td",
-            "props": {
-                "style": (
-                    "max-width: 420px; overflow: hidden; text-overflow: ellipsis; "
-                    "white-space: nowrap;"
-                ),
-                "title": str(title or value),
-            },
-            "text": value,
-        }
-
-    @staticmethod
-    def _type_cell(is_dir: bool) -> dict:
-        """构建目录/文件类型单元格。"""
-        return {
-            "component": "td",
-            "content": [{
-                "component": "VChip",
-                "props": {
-                    "color": "warning" if is_dir else "info",
-                    "size": "small",
-                    "variant": "tonal",
-                },
-                "text": "目录" if is_dir else "文件",
-            }],
         }

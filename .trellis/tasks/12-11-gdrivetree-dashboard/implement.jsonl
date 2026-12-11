@@ -1,0 +1,12 @@
+{"file": ".trellis/spec/plugin-v3/index.md", "reason": "V3 插件规范入口，确认仪表盘改造不越界"}
+{"file": ".trellis/spec/plugin-v3/page-api-envelope.md", "reason": "页面按钮 API 必须返回三键 envelope；布局避免固定高度 flex 压扁组件"}
+{"file": ".trellis/spec/plugin-v3/plugin-database-and-config-sharing.md", "reason": "插件 data/数据库边界、后台线程与锁的约束；本次不新增表结构"}
+{"file": ".trellis/spec/plugin-v3/cross-plugin-events.md", "reason": "STRM 通知走 tree.changed 事件；理解 full/truncated 与无回执语义"}
+{"file": ".trellis/spec/plugin-v3/webhook-subscription.md", "reason": "Webhook 渠道、到期时间、pageToken 与续期状态的展示口径"}
+{"file": ".trellis/spec/plugin-v3/kafka-change-consumer.md", "reason": "Kafka 连接、处理计数、最近触发时间与变更入树路径"}
+{"file": ".trellis/spec/plugin-v3/strm-notification.md", "reason": "STRM 通知内容与失败降级语义，避免把无回执写成已处理"}
+{"file": ".trellis/spec/plugin-v3/dashboard-telemetry.md", "reason": "仪表盘组件选择、有界遥测日志、trigger/mode 枚举与时间估算契约"}
+{"file": ".trellis/tasks/12-11-gdrivetree-dashboard/research/code-map.md", "reason": "现有页面、状态源、触发路径、并发约束与组件可用性调研"}
+{"file": ".trellis/tasks/12-11-gdrivetree-dashboard/prd.md", "reason": "需求、验收标准与范围边界"}
+{"file": ".trellis/tasks/12-11-gdrivetree-dashboard/design.md", "reason": "技术设计：有界日志模型、trigger 传播、仪表盘结构、测试策略"}
+{"file": ".trellis/tasks/12-11-gdrivetree-dashboard/implement.md", "reason": "实施顺序、验证命令、回滚点与交付检查"}

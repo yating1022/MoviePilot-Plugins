@@ -1,0 +1,11 @@
+{"file": ".trellis/spec/plugin-v3/index.md", "reason": "最终检查插件规范符合度"}
+{"file": ".trellis/spec/plugin-v3/page-api-envelope.md", "reason": "最终检查三键 envelope、按钮刷新与仪表盘布局"}
+{"file": ".trellis/spec/plugin-v3/plugin-database-and-config-sharing.md", "reason": "最终检查无表结构变更、锁与后台线程约定"}
+{"file": ".trellis/spec/plugin-v3/cross-plugin-events.md", "reason": "最终检查 STRM 事件摘要与“无消费回执”表述"}
+{"file": ".trellis/spec/plugin-v3/webhook-subscription.md", "reason": "最终检查 Webhook 到期/剩余/pageToken 展示口径"}
+{"file": ".trellis/spec/plugin-v3/kafka-change-consumer.md", "reason": "最终检查 Kafka 状态与变更事件的对应关系"}
+{"file": ".trellis/spec/plugin-v3/dashboard-telemetry.md", "reason": "最终检查仪表盘布局、遥测上限、trigger/mode 枚举与无回执语义"}
+{"file": ".trellis/tasks/12-11-gdrivetree-dashboard/prd.md", "reason": "逐条核对验收标准"}
+{"file": ".trellis/tasks/12-11-gdrivetree-dashboard/design.md", "reason": "核对实现与设计一致，尤其是 trigger/mode 枚举与有界上限"}
+{"file": ".trellis/tasks/12-11-gdrivetree-dashboard/implement.md", "reason": "核对实施清单、验证命令与回滚点是否执行"}
+{"file": ".trellis/tasks/12-11-gdrivetree-dashboard/research/code-map.md", "reason": "核对触发入口与状态源覆盖是否完整"}

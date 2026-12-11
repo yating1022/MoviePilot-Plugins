@@ -819,7 +819,7 @@ def test_refresh_thread_inherits_contextvars(
     )
     seen: List[str] = []
 
-    def fake_run(stop_event: Any, lock: Any) -> None:
+    def fake_run(stop_event: Any, lock: Any, trigger: str = "manual") -> None:
         seen.append(level_var.get())
         lock.release()
 
@@ -1996,7 +1996,7 @@ def test_changes_ingest_pagination_overrun_falls_back(
     monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeIngestClient)
     calls: List[bool] = []
     monkeypatch.setattr(
-        instance, "start_refresh", lambda: calls.append(True) or True,
+        instance, "start_refresh", lambda trigger="manual": calls.append(True) or True,
     )
     try:
         assert instance._run_changes_ingest({}) is False
@@ -2022,7 +2022,7 @@ def test_changes_ingest_stopping_skips_fallback_refresh(
     monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeIngestClient)
     calls: List[bool] = []
     monkeypatch.setattr(
-        instance, "start_refresh", lambda: calls.append(True) or True,
+        instance, "start_refresh", lambda trigger="manual": calls.append(True) or True,
     )
     try:
         assert instance._run_changes_ingest({}) is False
@@ -2030,3 +2030,184 @@ def test_changes_ingest_stopping_skips_fallback_refresh(
         _FakeIngestClient.error = None
     assert calls == []
 
+
+
+# ----------------------------------------------------------------------
+# 监控日志与仪表盘
+# ----------------------------------------------------------------------
+def _ingest_events(instance: Any, module: Any) -> List[Dict[str, Any]]:
+    """读取入树事件列表。"""
+    status = instance.get_data(module.INGEST_STATUS_KEY)
+    return list((status or {}).get("events") or [])
+
+
+def _node_payload(module: Any, file_id: str, path: str, *, is_dir: bool = False) -> Any:
+    """构造一个建树节点。"""
+    return module.TreeNodeData(
+        file_id=file_id,
+        parent_file_id="root",
+        name=path.rstrip("/").rsplit("/", 1)[-1] or "root",
+        mime_type=FOLDER if is_dir else "video/x-matroska",
+        is_dir=is_dir,
+        size=0 if is_dir else 10,
+        modified_time=0.0,
+        created_time=0.0,
+        path=path,
+        depth=1,
+        md5="",
+        trashed=False,
+        shortcut_target_id="",
+    )
+
+
+def test_manual_refresh_records_ingest_event(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """手动刷新写入 trigger=manual 的事件和最近节点。"""
+    instance = _new_plugin(plugin_module)
+    _FakeClient.fail = False
+    _FakeClient.root_info = plugin_module.RootInfo(
+        file_id="root", name="Root", drive_id="", corpora="user"
+    )
+    monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeClient)
+    assert instance.start_refresh(trigger="manual") is True
+    instance._thread.join(timeout=5)
+    events = _ingest_events(instance, plugin_module)
+    assert events
+    assert events[0]["trigger"] == "manual"
+    assert events[0]["trigger_label"] == "手动刷新"
+    assert events[0]["added"] >= 1
+    status = instance.get_data(plugin_module.INGEST_STATUS_KEY)
+    assert status["recent_added"]
+    assert status["recent_added"][0]["trigger"] == "manual"
+
+
+def test_scheduler_records_trigger_and_status(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """定时入口写入 scheduler 事件与调度结果。"""
+    instance = _new_plugin(plugin_module)
+    _FakeClient.fail = False
+    _FakeClient.root_info = plugin_module.RootInfo(
+        file_id="root", name="Root", drive_id="", corpora="user"
+    )
+    monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeClient)
+    instance.refresh_from_scheduler()
+    instance._thread.join(timeout=5)
+    scheduler_status = instance.get_data(plugin_module.SCHEDULER_STATUS_KEY)
+    assert scheduler_status["last_result"] == "started"
+    assert scheduler_status["run_count"] == 1
+    events = _ingest_events(instance, plugin_module)
+    assert events[0]["trigger"] == "scheduler"
+    assert events[0]["trigger_label"] == "定时刷新"
+
+
+def test_failed_refresh_records_error_event(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """刷新失败也写入事件，便于页面说明原因。"""
+    instance = _new_plugin(plugin_module)
+    _FakeClient.fail = True
+    _FakeClient.error = plugin_module.GDriveTreeError("network down")
+    _FakeClient.root_info = plugin_module.RootInfo(
+        file_id="root", name="Root", drive_id="", corpora="user"
+    )
+    monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeClient)
+    assert instance.start_refresh(trigger="manual") is True
+    instance._thread.join(timeout=5)
+    events = _ingest_events(instance, plugin_module)
+    assert events[0]["error"] == "network down"
+    assert events[0]["added"] == 0
+    assert events[0]["trigger"] == "manual"
+
+
+def test_strm_notify_status_is_saved(plugin_module: Any) -> None:
+    """STRM 开启时保存最近一次通知内容。"""
+    instance = _new_plugin(plugin_module)
+    instance._strm_notify = True
+    instance._strm_plugin_id = "GDriveStrm"
+    node = _node_payload(plugin_module, "f1", "/Movies/a.mkv")
+    change = plugin_module.change_from_nodes("refresh", added=[node])
+    instance._publish_tree_change(change)
+    status = instance.get_data(plugin_module.STRM_STATUS_KEY)
+    assert status["ok"] is True
+    assert status["target"] == "GDriveStrm"
+    assert status["sample"] == ["/Movies/a.mkv"]
+
+
+def test_strm_notify_disabled_writes_nothing(plugin_module: Any) -> None:
+    """STRM 关闭时不写通知状态。"""
+    instance = _new_plugin(plugin_module)
+    instance._strm_notify = False
+    node = _node_payload(plugin_module, "f1", "/Movies/a.mkv")
+    instance._publish_tree_change(
+        plugin_module.change_from_nodes("refresh", added=[node])
+    )
+    assert instance.get_data(plugin_module.STRM_STATUS_KEY) is None
+
+
+def test_archive_upsert_records_event(plugin_module: Any) -> None:
+    """归档补录写入 trigger=archive 的事件。"""
+    instance = _new_plugin(plugin_module)
+    node = _node_payload(plugin_module, "a1", "/电视剧/Show/", is_dir=True)
+    instance._upsert_nodes([node], detail="归档记录 #7 → /电视剧/Show/")
+    events = _ingest_events(instance, plugin_module)
+    assert events[0]["trigger"] == "archive"
+    assert "归档记录 #7" in events[0]["detail"]
+
+
+def test_changes_ingest_records_event(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """Kafka 增量成功写入 trigger=changes 的事件。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    instance.save_data(plugin_module.CHANGES_CURSOR_KEY, {"page_token": "t0"})
+    _FakeIngestClient.error = None
+    monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeIngestClient)
+    assert instance._run_changes_ingest({"channel_id": "channel-123456"}) is True
+    events = _ingest_events(instance, plugin_module)
+    assert events[0]["trigger"] == "changes"
+    assert "topic=" in events[0]["detail"]
+    assert "channel=channel-" in events[0]["detail"]
+
+
+def test_clear_records_event(plugin_module: Any) -> None:
+    """清空操作写入 trigger=clear 的事件。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    instance.api_clear()
+    events = _ingest_events(instance, plugin_module)
+    assert events[0]["trigger"] == "clear"
+    assert events[0]["removed"] == 3
+
+
+def _collect_page(node: Any, components: List[str], texts: List[str]) -> None:
+    """递归收集页面组件名与文本。"""
+    if isinstance(node, dict):
+        name = node.get("component")
+        if isinstance(name, str):
+            components.append(name)
+        text = node.get("text")
+        if isinstance(text, str):
+            texts.append(text)
+        for item in node.get("content") or []:
+            _collect_page(item, components, texts)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            _collect_page(item, components, texts)
+
+
+def test_get_page_renders_dashboard(plugin_module: Any) -> None:
+    """正常状态页面无 VAlert/分页，包含最新入树。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    page = instance.get_page()
+    components: List[str] = []
+    texts: List[str] = []
+    _collect_page(page, components, texts)
+    joined = " ".join(texts)
+    assert "VAlert" not in components
+    assert "最新入树" in joined
+    assert "上一页" not in joined
+    assert "下一页" not in joined
