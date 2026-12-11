@@ -51,6 +51,22 @@ from .tree_events import (
     change_from_nodes,
     full_signal,
 )
+from .webhook_subscriber import (
+    STATE_KEY as WEBHOOK_STATE_KEY,
+    WebhookSettings,
+    build_state,
+    build_watch_body,
+    config_fingerprint,
+    empty_state,
+    has_channel,
+    is_due,
+    merge_error,
+    new_channel_id,
+    normalize_settings,
+    parse_state,
+    state_summary,
+    url_problem,
+)
 
 DEFAULT_SOURCE_PLUGIN = "GDriveStorage"
 DEFAULT_STRM_PLUGIN = "GDriveStrm"
@@ -61,6 +77,9 @@ DEFAULT_MAX_PAGES = 2000
 DEFAULT_MAX_NODES = 200_000
 DEFAULT_PAGE_SIZE = 20
 DEFAULT_ARCHIVE_INTERVAL_MINUTES = 5
+DEFAULT_WEBHOOK_EXPIRATION_HOURS = 24
+DEFAULT_WEBHOOK_RENEW_BEFORE_MINUTES = 60
+DEFAULT_WEBHOOK_CHECK_INTERVAL_MINUTES = 5
 ARCHIVE_MAX_RETRIES = 3
 ARCHIVE_SCAN_LIMIT = 50
 
@@ -318,7 +337,7 @@ class GDriveTree(_PluginBase):
         "复用 Google Drive 存储插件的授权配置，一次性拉取文件元数据并在本地建树，"
         "把指定根目录的目录树持久化到插件自有数据库，支持手动和定时刷新。"
     )
-    plugin_version = "1.2.8"
+    plugin_version = "1.2.9"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "gdrivetree_"
@@ -342,6 +361,11 @@ class GDriveTree(_PluginBase):
         self._archive_interval_minutes = DEFAULT_ARCHIVE_INTERVAL_MINUTES
         self._strm_notify = False
         self._strm_plugin_id = DEFAULT_STRM_PLUGIN
+        self._webhook_enabled = False
+        self._webhook_settings: WebhookSettings = normalize_settings({})
+        self._webhook_lock = threading.Lock()
+        self._webhook_thread: Optional[threading.Thread] = None
+        self._webhook_stop_event: Optional[threading.Event] = None
         self._page = 1
         self._stop_event = threading.Event()
         self._refresh_lock = threading.Lock()
@@ -371,6 +395,8 @@ class GDriveTree(_PluginBase):
         self._archive_interval_minutes = cfg["archive_poll_interval_minutes"]
         self._strm_notify = bool(cfg["strm_notify"])
         self._strm_plugin_id = cfg["strm_plugin_id"]
+        self._webhook_enabled = bool(cfg["webhook_enabled"])
+        self._webhook_settings = normalize_settings(cfg)
         self._page = 1
         self._thread = None
         self._archive_thread = None
@@ -385,8 +411,22 @@ class GDriveTree(_PluginBase):
                 f"{'开启' if self._strm_notify else '关闭'}"
                 f"（目标={self._strm_plugin_id}）"
             )
+            if self._webhook_enabled:
+                logger.info(
+                    "【GDriveTree】Webhook 订阅：开启"
+                    f"（有效期={self._webhook_settings.expiration_seconds // 3600}h，"
+                    f"提前={self._webhook_settings.renew_before_seconds // 60}min）"
+                )
         else:
             logger.debug("【GDriveTree】插件未启用")
+        try:
+            if self._enabled and self._webhook_enabled:
+                self._start_webhook_task("maintain")
+            elif self._load_webhook_state().get("channel_id"):
+                # 停用或关闭 webhook 时异步停止旧渠道，避免中转站继续收到通知。
+                self._start_webhook_task("teardown")
+        except Exception:
+            logger.debug("【GDriveTree】启动 webhook 维护线程失败", exc_info=True)
 
     def get_state(self) -> bool:
         """返回插件启用状态。"""
@@ -398,8 +438,11 @@ class GDriveTree(_PluginBase):
         return []
 
     def stop_service(self) -> None:
-        """中止刷新线程并等待其退出，可重复调用。"""
+        """中止刷新与 webhook 线程并等待其退出，可重复调用。"""
         self._stop_event.set()
+        webhook_event = self._webhook_stop_event
+        if webhook_event is not None:
+            webhook_event.set()
         client = self._client
         self._client = None
         if client is not None:
@@ -413,6 +456,12 @@ class GDriveTree(_PluginBase):
             if thread.is_alive():
                 logger.warning("【GDriveTree】刷新线程未在 5 秒内退出")
         self._thread = None
+        webhook_thread = self._webhook_thread
+        if webhook_thread is not None and webhook_thread.is_alive():
+            webhook_thread.join(timeout=5)
+            if webhook_thread.is_alive():
+                logger.warning("【GDriveTree】Webhook 线程未在 5 秒内退出")
+        self._webhook_thread = None
 
     def get_database_models(self) -> List[Type[Any]]:
         """声明插件自有表。"""
@@ -427,6 +476,7 @@ class GDriveTree(_PluginBase):
         source_plugin_id = str(
             cfg.get("source_plugin_id") or DEFAULT_SOURCE_PLUGIN
         ).strip() or DEFAULT_SOURCE_PLUGIN
+        webhook = normalize_settings(cfg)
         return {
             "enabled": bool(cfg.get("enabled")),
             "source_plugin_id": source_plugin_id,
@@ -452,6 +502,12 @@ class GDriveTree(_PluginBase):
             "strm_plugin_id": str(
                 cfg.get("strm_plugin_id") or DEFAULT_STRM_PLUGIN
             ).strip() or DEFAULT_STRM_PLUGIN,
+            "webhook_enabled": webhook.enabled,
+            "webhook_url": webhook.url,
+            "webhook_token": webhook.token,
+            "webhook_expiration_hours": webhook.expiration_seconds // 3600,
+            "webhook_renew_before_minutes": webhook.renew_before_seconds // 60,
+            "webhook_check_interval_minutes": webhook.check_interval_seconds // 60,
         }
 
     def get_form(self) -> Tuple[Optional[List[dict]], Dict[str, Any]]:
@@ -663,6 +719,110 @@ class GDriveTree(_PluginBase):
                             },
                         ],
                     },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [{
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "webhook_enabled",
+                                        "label": "启用 Webhook 订阅",
+                                        "hint": (
+                                            "向 Google 注册 changes.watch，"
+                                            "把变更通知发送到中转站"
+                                        ),
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 8},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "webhook_url",
+                                        "label": "中转站 Webhook URL",
+                                        "placeholder": (
+                                            "https://relay.example.com/"
+                                            "webhooks/google-drive"
+                                        ),
+                                        "hint": (
+                                            "必须是公网 HTTPS，证书需被 "
+                                            "Google 信任；通知请求体为空"
+                                        ),
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "webhook_token",
+                                        "label": "Webhook 路由 Token",
+                                        "hint": (
+                                            "原样通过 X-Goog-Channel-Token "
+                                            "回传，用于 Kafka 路由与来源校验"
+                                        ),
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 2},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "webhook_expiration_hours",
+                                        "label": "渠道有效期（小时）",
+                                        "type": "number",
+                                        "min": 1,
+                                        "max": 168,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "webhook_renew_before_minutes",
+                                        "label": "提前续期（分钟）",
+                                        "type": "number",
+                                        "min": 5,
+                                        "max": 1440,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "webhook_check_interval_minutes",
+                                        "label": "检查周期（分钟）",
+                                        "type": "number",
+                                        "min": 1,
+                                        "max": 60,
+                                    },
+                                }],
+                            },
+                        ],
+                    },
                 ],
             }
         ], {
@@ -679,6 +839,12 @@ class GDriveTree(_PluginBase):
             "archive_poll_interval_minutes": DEFAULT_ARCHIVE_INTERVAL_MINUTES,
             "strm_notify": False,
             "strm_plugin_id": DEFAULT_STRM_PLUGIN,
+            "webhook_enabled": False,
+            "webhook_url": "",
+            "webhook_token": "",
+            "webhook_expiration_hours": DEFAULT_WEBHOOK_EXPIRATION_HOURS,
+            "webhook_renew_before_minutes": DEFAULT_WEBHOOK_RENEW_BEFORE_MINUTES,
+            "webhook_check_interval_minutes": DEFAULT_WEBHOOK_CHECK_INTERVAL_MINUTES,
         }
 
     # ------------------------------------------------------------------
@@ -707,6 +873,16 @@ class GDriveTree(_PluginBase):
                     "seconds": max(60, self._archive_interval_minutes * 60)
                 },
             })
+        if self._webhook_enabled:
+            services.append({
+                "id": "GDriveTreeWebhook",
+                "name": "Google Drive 目录树（Webhook 续期）",
+                "trigger": "interval",
+                "func": self.webhook_from_scheduler,
+                "kwargs": {
+                    "seconds": max(60, self._webhook_settings.check_interval_seconds)
+                },
+            })
         return services
 
     def refresh_from_scheduler(self) -> None:
@@ -718,6 +894,216 @@ class GDriveTree(_PluginBase):
                 logger.info("【GDriveTree】定时刷新跳过：已有刷新任务在运行")
         except Exception:
             logger.exception("【GDriveTree】启动定时刷新失败")
+
+    # ------------------------------------------------------------------
+    # Webhook 订阅
+    # ------------------------------------------------------------------
+    def webhook_from_scheduler(self) -> None:
+        """调度器入口：只在到期时维护渠道，立即返回。"""
+        if not self._enabled or not self._webhook_enabled:
+            return
+        try:
+            if not self._start_webhook_task("maintain"):
+                logger.debug("【GDriveTree】Webhook 维护跳过：已有任务在运行")
+        except Exception:
+            logger.exception("【GDriveTree】启动 Webhook 维护失败")
+
+    def _start_webhook_task(self, intent: str, force: bool = False) -> bool:
+        """
+        启动后台 webhook 任务。
+
+        :param intent: ``maintain`` 或 ``teardown``
+        :param force: maintain 时忽略到期判断，强制重建渠道
+        :return: True 已启动；False 已有任务
+        """
+        if not self._webhook_lock.acquire(blocking=False):
+            return False
+        stop_event = threading.Event()
+        self._webhook_stop_event = stop_event
+        try:
+            thread = threading.Thread(
+                target=self._run_webhook_task,
+                args=(stop_event, intent, force),
+                name="GDriveTree-webhook",
+                daemon=True,
+            )
+            self._webhook_thread = thread
+            thread.start()
+            return True
+        except Exception:
+            self._webhook_lock.release()
+            raise
+
+    def _run_webhook_task(
+        self,
+        stop_event: threading.Event,
+        intent: str,
+        force: bool,
+    ) -> None:
+        """后台线程主体：维护或拆除渠道。"""
+        try:
+            if intent == "teardown":
+                self._teardown_webhook(stop_event)
+            else:
+                self._maintain_webhook(stop_event, force=force)
+        except GDriveTreeCancelled:
+            logger.info("【GDriveTree】Webhook 任务已中止")
+        except Exception as err:
+            logger.exception("【GDriveTree】Webhook 任务失败")
+            self._save_webhook_error(self._load_webhook_state(), err)
+        finally:
+            try:
+                self._webhook_lock.release()
+            except RuntimeError:
+                pass
+
+    def _new_webhook_client(self) -> GDriveTreeClient:
+        """按源插件配置构造独立客户端，任务结束由调用方关闭。"""
+        source = self._read_source_config()
+        return GDriveTreeClient(
+            client_id=source["client_id"],
+            client_secret=source["client_secret"],
+            refresh_token=source["refresh_token"],
+        )
+
+    def _maintain_webhook(
+        self,
+        stop_event: threading.Event,
+        force: bool = False,
+    ) -> None:
+        """建立或续期 webhook 渠道；失败保留旧状态。"""
+        settings = self._webhook_settings
+        state = self._load_webhook_state()
+        problem = url_problem(settings.url)
+        if problem:
+            logger.warning(f"【GDriveTree】Webhook 未建立：{problem}")
+            self._save_webhook_error(state, problem)
+            return
+        now_ms = int(time.time() * 1000)
+        fingerprint = config_fingerprint(settings)
+        due = (
+            force
+            or not has_channel(state)
+            or state.get("config_fingerprint") != fingerprint
+            or is_due(
+                state,
+                now_ms,
+                settings.renew_before_seconds * 1000,
+            )
+        )
+        # 未到期时只做本地判断，不读取源插件配置、不构造客户端。
+        if not due:
+            return
+        client = self._new_webhook_client()
+        try:
+            page_token = str(state.get("page_token") or "")
+            if not page_token:
+                if state.get("channel_id"):
+                    logger.warning(
+                        "【GDriveTree】Webhook 状态缺少 pageToken，"
+                        "已重新获取；上次订阅以来的变更可能遗漏"
+                    )
+                page_token = client.get_start_page_token(
+                    stop_event=stop_event,
+                )
+            channel_id = new_channel_id()
+            body = build_watch_body(settings, channel_id, now_ms)
+            response = client.watch_changes(
+                page_token=page_token,
+                address=str(body["address"]),
+                channel_id=str(body["id"]),
+                token=str(body.get("token") or ""),
+                expiration_ms=int(body.get("expiration") or 0),
+                stop_event=stop_event,
+            )
+            new_state = build_state(
+                response,
+                page_token=page_token,
+                fingerprint=fingerprint,
+                now_ms=now_ms,
+                fallback_expiration_ms=now_ms + settings.expiration_seconds * 1000,
+                created_at=str(state.get("created_at") or ""),
+            )
+            if not has_channel(new_state):
+                raise GDriveTreeError("Google 返回的 webhook 渠道信息不完整")
+            self.save_data(WEBHOOK_STATE_KEY, new_state)
+            logger.info(
+                "【GDriveTree】Webhook 渠道已建立："
+                f"channel={new_state.get('channel_id')}，"
+                f"到期={new_state.get('expiration_ms')}，"
+                f"pageToken={'已保存' if page_token else '缺失'}"
+            )
+            old_channel = str(state.get("channel_id") or "")
+            old_resource = str(state.get("resource_id") or "")
+            if old_channel and old_resource and old_channel != new_state["channel_id"]:
+                try:
+                    client.stop_channel(
+                        channel_id=old_channel,
+                        resource_id=old_resource,
+                        stop_event=stop_event,
+                    )
+                except Exception:
+                    logger.warning(
+                        "【GDriveTree】停止旧 Webhook 渠道失败，将等待自然过期",
+                        exc_info=True,
+                    )
+        finally:
+            client.close()
+
+    def _teardown_webhook(self, stop_event: threading.Event) -> None:
+        """停用插件或关闭 webhook 时停止渠道并清理状态。"""
+        state = self._load_webhook_state()
+        channel_id = str(state.get("channel_id") or "")
+        resource_id = str(state.get("resource_id") or "")
+        if not channel_id or not resource_id:
+            self._clear_webhook_state()
+            return
+        client = self._new_webhook_client()
+        try:
+            try:
+                client.stop_channel(
+                    channel_id=channel_id,
+                    resource_id=resource_id,
+                    stop_event=stop_event,
+                )
+            except Exception as err:
+                status = int(getattr(err, "status_code", 0) or 0)
+                if status not in (404, 410):
+                    raise
+            self._clear_webhook_state()
+            logger.info("【GDriveTree】Webhook 渠道已停止")
+        finally:
+            client.close()
+
+    def _load_webhook_state(self) -> Dict[str, Any]:
+        """读取并归一化 webhook 状态。"""
+        try:
+            return parse_state(self.get_data(WEBHOOK_STATE_KEY))
+        except Exception:
+            logger.debug("【GDriveTree】读取 Webhook 状态失败", exc_info=True)
+            return empty_state()
+
+    def _save_webhook_error(self, state: Dict[str, Any], error: Any) -> None:
+        """保存最近一次 webhook 错误，不破坏已有渠道信息。"""
+        try:
+            self.save_data(
+                WEBHOOK_STATE_KEY,
+                merge_error(state, error, int(time.time() * 1000)),
+            )
+        except Exception:
+            logger.debug("【GDriveTree】保存 Webhook 错误状态失败", exc_info=True)
+
+    def _clear_webhook_state(self) -> None:
+        """清理 webhook 状态。"""
+        try:
+            self.del_data(WEBHOOK_STATE_KEY)
+            return
+        except Exception:
+            pass
+        try:
+            self.save_data(WEBHOOK_STATE_KEY, empty_state())
+        except Exception:
+            logger.debug("【GDriveTree】清理 Webhook 状态失败", exc_info=True)
 
     # ------------------------------------------------------------------
     # 刷新编排
@@ -2116,6 +2502,20 @@ class GDriveTree(_PluginBase):
                 "auth": "bear",
                 "summary": "归档增量状态",
             },
+            {
+                "path": "/webhook/status",
+                "endpoint": self.api_webhook_status,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "Webhook 订阅状态",
+            },
+            {
+                "path": "/webhook/resubscribe",
+                "endpoint": self.api_webhook_resubscribe,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "立即重建 Webhook 渠道",
+            },
         ]
 
     def api_refresh(self) -> Dict[str, Any]:
@@ -2255,6 +2655,57 @@ class GDriveTree(_PluginBase):
             },
         }
 
+    def api_webhook_status(self) -> Dict[str, Any]:
+        """返回 webhook 订阅状态，不暴露 Token 与 pageToken。"""
+        settings = self._webhook_settings
+        state = self._load_webhook_state()
+        data = {
+            "enabled": bool(self._webhook_enabled),
+            "url": settings.url,
+            "token_configured": bool(settings.token),
+            "expiration_seconds": settings.expiration_seconds,
+            "renew_before_seconds": settings.renew_before_seconds,
+            "check_interval_seconds": settings.check_interval_seconds,
+            **state_summary(state, int(time.time() * 1000)),
+        }
+        return {
+            "success": True,
+            "message": "Webhook 状态已刷新",
+            "data": data,
+        }
+
+    def api_webhook_resubscribe(self) -> Dict[str, Any]:
+        """强制重建 webhook 渠道，便于验证中转站。"""
+        if not self._enabled:
+            return {"success": False, "message": "插件未启用", "data": None}
+        if not self._webhook_enabled:
+            return {
+                "success": False,
+                "message": "Webhook 未启用",
+                "data": None,
+            }
+        problem = url_problem(self._webhook_settings.url)
+        if problem:
+            return {
+                "success": False,
+                "message": problem,
+                "data": None,
+            }
+        try:
+            started = self._start_webhook_task("maintain", force=True)
+        except Exception as err:
+            logger.exception("【GDriveTree】启动 Webhook 重建失败")
+            return {
+                "success": False,
+                "message": f"启动 Webhook 重建失败：{err}",
+                "data": None,
+            }
+        return {
+            "success": True,
+            "message": "Webhook 重建已启动" if started else "Webhook 任务正在运行",
+            "data": {"started": started},
+        }
+
     # ------------------------------------------------------------------
     # 页面
     # ------------------------------------------------------------------
@@ -2308,6 +2759,32 @@ class GDriveTree(_PluginBase):
             archive_text = "归档增量：未开启。"
         contents.append(self._alert("info", archive_text))
 
+        if self._webhook_enabled:
+            summary = state_summary(
+                self._load_webhook_state(),
+                int(time.time() * 1000),
+            )
+            if summary["last_error"]:
+                contents.append(self._alert(
+                    "warning",
+                    f"Webhook：最近错误 {summary['last_error']}；"
+                    f"渠道 {summary['channel_id'] or '-'}；"
+                    f"到期 {summary['expires_at'] or '-'}。",
+                ))
+            elif summary["has_channel"]:
+                contents.append(self._alert(
+                    "info",
+                    f"Webhook：渠道 {summary['channel_id']}，"
+                    f"到期 {summary['expires_at']}，"
+                    f"剩余 {summary['remaining_seconds']}s，"
+                    f"pageToken "
+                    f"{'已保存' if summary['page_token_present'] else '缺失'}。",
+                ))
+            else:
+                contents.append(self._alert(
+                    "warning", "Webhook：尚未建立订阅。",
+                ))
+
         if meta.get("root_file_id"):
             contents.append(self._alert(
                 "info",
@@ -2332,6 +2809,12 @@ class GDriveTree(_PluginBase):
             self._page_button("扫描归档", "mdi-history", "/archive/scan"),
             self._page_button("清空数据", "mdi-delete-sweep", "/clear"),
         ]
+        if self._webhook_enabled:
+            buttons.append(
+                self._page_button(
+                    "重建 Webhook", "mdi-webhook", "/webhook/resubscribe",
+                )
+            )
         contents.append({
             "component": "div",
             "props": {"class": "d-flex flex-wrap ga-2 mb-3 flex-shrink-0"},

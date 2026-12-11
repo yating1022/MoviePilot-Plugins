@@ -1,6 +1,7 @@
-"""Google Drive 目录树抓取客户端（只读）。
+"""Google Drive 目录树抓取与变更订阅客户端。
 
-只负责 OAuth 刷新与 ``files.list`` 全量分页，不依赖 MoviePilot 宿主。
+负责 OAuth 刷新、``files.list`` 全量分页，以及 ``changes.watch`` /
+``channels.stop`` 的变更通知订阅；不依赖 MoviePilot 宿主。
 HTTP 传输层可在测试中注入，默认延迟导入 ``httpx2``，回退 ``httpx``。
 """
 
@@ -419,6 +420,137 @@ class GDriveTreeClient:
             f"目录 {identifier} 子项超过 {max_pages} 页，已中止列举"
         )
 
+    # ------------------------------------------------------------------
+    # 变更通知订阅
+    # ------------------------------------------------------------------
+    def get_start_page_token(
+        self,
+        *,
+        drive_id: str = "",
+        supports_all_drives: bool = True,
+        stop_event: Optional[Any] = None,
+    ) -> str:
+        """
+        获取变更日志起始游标。
+
+        :param drive_id: 共享盘 ID；为空表示用户级
+        :param supports_all_drives: 是否声明支持共享盘
+        :param stop_event: 可选中止事件
+        :return: ``startPageToken``
+        :raises GDriveTreeError: Google 未返回游标
+        """
+        params: Dict[str, Any] = {}
+        if drive_id:
+            params["driveId"] = drive_id
+        if supports_all_drives:
+            params["supportsAllDrives"] = "true"
+        response = self._request(
+            "GET",
+            f"{DRIVE_API}/changes/startPageToken",
+            params=params,
+            stop_event=stop_event,
+        )
+        data = self._json(response)
+        token = str(data.get("startPageToken") or "").strip()
+        if not token:
+            raise GDriveTreeError("Google 未返回 startPageToken，无法订阅变更通知")
+        return token
+
+    def watch_changes(
+        self,
+        *,
+        page_token: str,
+        address: str,
+        channel_id: str,
+        token: str = "",
+        expiration_ms: int = 0,
+        drive_id: str = "",
+        include_items_from_all_drives: bool = True,
+        supports_all_drives: bool = True,
+        stop_event: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """
+        注册 Google Drive 变更通知渠道。
+
+        :param page_token: ``getStartPageToken`` 返回的游标
+        :param address: 中转站 Webhook URL（HTTPS）
+        :param channel_id: 本次渠道 ID，续期时必须更换
+        :param token: 可选路由 Token，Google 通过 Header 原样回传
+        :param expiration_ms: 期望到期时间（毫秒时间戳）
+        :param drive_id: 共享盘 ID；为空表示用户级
+        :param include_items_from_all_drives: 用户级订阅时包含共享盘条目
+        :param supports_all_drives: 是否声明支持共享盘
+        :param stop_event: 可选中止事件
+        :return: Google 返回的 Channel 字典
+        :raises GDriveTreeError: 参数非法或 Google 未返回渠道 ID
+        """
+        page_token = str(page_token or "").strip()
+        address = str(address or "").strip()
+        channel_id = str(channel_id or "").strip()
+        if not page_token:
+            raise GDriveTreeError("changes.watch 缺少 pageToken")
+        if not address:
+            raise GDriveTreeError("changes.watch 缺少中转站地址")
+        if not channel_id or len(channel_id) > 64:
+            raise GDriveTreeError("changes.watch 渠道 ID 为空或超过 64 字符")
+        params: Dict[str, Any] = {"pageToken": page_token}
+        if supports_all_drives:
+            params["supportsAllDrives"] = "true"
+        if drive_id:
+            params["driveId"] = drive_id
+        elif include_items_from_all_drives:
+            params["includeItemsFromAllDrives"] = "true"
+        payload: Dict[str, Any] = {
+            "id": channel_id,
+            "type": "web_hook",
+            "address": address,
+        }
+        token = str(token or "").strip()
+        if token:
+            payload["token"] = token[:256]
+        if expiration_ms and int(expiration_ms) > 0:
+            payload["expiration"] = int(expiration_ms)
+        response = self._request(
+            "POST",
+            f"{DRIVE_API}/changes/watch",
+            params=params,
+            data=json.dumps(payload, ensure_ascii=False),
+            headers={"Content-Type": "application/json; charset=UTF-8"},
+            stop_event=stop_event,
+        )
+        data = self._json(response)
+        if not str(data.get("id") or "").strip():
+            raise GDriveTreeError("Google 未返回 webhook 渠道 ID")
+        return data
+
+    def stop_channel(
+        self,
+        *,
+        channel_id: str,
+        resource_id: str,
+        stop_event: Optional[Any] = None,
+    ) -> None:
+        """
+        停止一个变更通知渠道。
+
+        :param channel_id: 渠道 ID
+        :param resource_id: Google 返回的 resourceId
+        :param stop_event: 可选中止事件
+        :raises GDriveTreeError: 参数缺失或请求失败
+        """
+        channel_id = str(channel_id or "").strip()
+        resource_id = str(resource_id or "").strip()
+        if not channel_id or not resource_id:
+            raise GDriveTreeError("停止渠道缺少 channel_id 或 resource_id")
+        payload = {"id": channel_id, "resourceId": resource_id}
+        self._request(
+            "POST",
+            f"{DRIVE_API}/channels/stop",
+            data=json.dumps(payload, ensure_ascii=False),
+            headers={"Content-Type": "application/json; charset=UTF-8"},
+            stop_event=stop_event,
+        )
+
     def close(self) -> None:
         """关闭传输层。"""
         try:
@@ -435,7 +567,7 @@ class GDriveTreeClient:
         url: str,
         *,
         params: Optional[Dict[str, Any]] = None,
-        data: Optional[Dict[str, Any]] = None,
+        data: Optional[Any] = None,
         headers: Optional[Dict[str, str]] = None,
         auth: bool = True,
         retry: bool = True,

@@ -19,6 +19,8 @@
   唯一命中才采用云端真实名称；多个候选时报歧义并记录候选名。
 - **STRM 联动**：可选中开启「通知 STRM 插件」，刷新/归档/清空后向指定插件发送
   `tree.changed` 事件，供 Google STRM 管理插件秒级增量生成 STRM。
+- **变更通知订阅**：可选调用 Google Drive `changes.watch`，把变更通知注册到自建中转站，
+  自动提前续期；通知只表示「有变化」，后续由 Kafka 消费者调用 `changes.list` 拉明细。
 - **浏览与搜索**：详情页分页表格；`/search` API 支持按名称/路径关键字搜索。
 
 ## 前置条件
@@ -45,6 +47,12 @@
 | 归档轮询间隔（分钟） | 5 | 1–1440 |
 | 通知 STRM 插件 | 关 | 目录树变化后发送 `tree.changed` 事件 |
 | STRM 插件 ID | `GDriveStrm` | 目标插件实例 ID；分身填分身 ID |
+| 启用 Webhook 订阅 | 关 | 向 Google 注册 `changes.watch` 渠道 |
+| 中转站 Webhook URL | 空 | 必须是公网 HTTPS，且证书被 Google 信任 |
+| Webhook 路由 Token | 空 | 通过 `X-Goog-Channel-Token` 回传，用于 Kafka 路由与来源校验 |
+| 渠道有效期（小时） | 24 | 1–168；Google 上限 7 天 |
+| 提前续期（分钟） | 60 | 5–1440，且不超过有效期一半 |
+| 检查周期（分钟） | 5 | 1–60；只在临期时真正调用 Google |
 
 ## 抓取原理与限制
 
@@ -78,8 +86,23 @@
 | `/clear` | 无 | 清空节点并重置统计；刷新进行中会被拒绝 |
 | `/archive/scan` | 无 | 立即扫描归档记录 |
 | `/archive/status` | 无 | 归档增量处理状态 |
+| `/webhook/status` | 无 | Webhook 渠道状态、到期时间与最近错误 |
+| `/webhook/resubscribe` | 无 | 立即重建 Webhook 渠道 |
 
 所有接口返回恰好三键 `{success, message, data}`。
+
+## Webhook 变更订阅
+
+开启后，插件调用 `changes.getStartPageToken` 获取游标，再用 `changes.watch` 把渠道注册到
+「中转站 Webhook URL」。Google 发往中转站的是**空 body 的 POST**，Header 携带
+`X-Goog-Channel-ID`、`X-Goog-Channel-Token`、`X-Goog-Resource-State`、
+`X-Goog-Message-Number` 等；中转站需快速返回 `200/201/202/204/102`。
+
+- 渠道不会自动续期：插件在到期前用新渠道 ID 重新注册，成功后停止旧渠道。
+- `X-Goog-Channel-ID` 每次续期都会变；Kafka 消息应以 `X-Goog-Channel-Token` 作为稳定路由标识。
+- 通知不包含文件 ID / 文件名，只表示「有变化」；后续消费者需用 `changes.list` 拉取明细。
+- `pageToken` 只在首次订阅时获取并保存在插件数据 `webhook_state` 中，续期不会覆盖。
+- 中转站 URL 必须是公网 HTTPS 且证书有效；内网 / NAS 无公网入口时不要启用。
 
 ## STRM 事件通知
 

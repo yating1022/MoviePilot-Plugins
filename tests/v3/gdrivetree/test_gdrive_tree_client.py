@@ -429,3 +429,114 @@ def test_close_closes_transport() -> None:
     transport = FakeTransport([])
     _make_client(transport).close()
     assert transport.closed is True
+
+
+def test_get_start_page_token() -> None:
+    """起始游标携带共享盘参数并返回 token。"""
+    transport = FakeTransport([
+        _token(),
+        FakeResponse(payload={"startPageToken": "cursor-1"}),
+    ])
+    token = _make_client(transport).get_start_page_token(drive_id="drive-1")
+    assert token == "cursor-1"
+    call = transport.calls[1]
+    assert call["method"] == "GET"
+    assert call["url"].endswith("/changes/startPageToken")
+    assert call["params"]["driveId"] == "drive-1"
+    assert call["params"]["supportsAllDrives"] == "true"
+
+
+def test_get_start_page_token_rejects_empty_response() -> None:
+    """Google 未返回游标时抛错。"""
+    transport = FakeTransport([
+        _token(),
+        FakeResponse(payload={}),
+    ])
+    with pytest.raises(GDriveTreeError):
+        _make_client(transport).get_start_page_token()
+
+
+def test_watch_changes_sends_json_channel() -> None:
+    """注册渠道使用 JSON body，并声明共享盘范围。"""
+    transport = FakeTransport([
+        _token(),
+        FakeResponse(payload={
+            "kind": "api#channel",
+            "id": "channel-1",
+            "resourceId": "resource-1",
+            "resourceUri": "https://www.googleapis.com/drive/v3/changes",
+            "expiration": "1765584000000",
+        }),
+    ])
+    response = _make_client(transport).watch_changes(
+        page_token="cursor-1",
+        address="https://relay.example.com/hook",
+        channel_id="channel-1",
+        token="gdrivetree:main",
+        expiration_ms=1765584000000,
+    )
+    assert response["id"] == "channel-1"
+    call = transport.calls[1]
+    assert call["method"] == "POST"
+    assert call["url"].endswith("/changes/watch")
+    assert call["params"]["pageToken"] == "cursor-1"
+    assert call["params"]["supportsAllDrives"] == "true"
+    assert call["params"]["includeItemsFromAllDrives"] == "true"
+    assert "driveId" not in call["params"]
+    assert call["headers"]["Content-Type"].startswith("application/json")
+    body = json.loads(call["data"])
+    assert body == {
+        "id": "channel-1",
+        "type": "web_hook",
+        "address": "https://relay.example.com/hook",
+        "token": "gdrivetree:main",
+        "expiration": 1765584000000,
+    }
+
+
+def test_watch_changes_drive_scoped_omits_all_drives_flag() -> None:
+    """指定共享盘时不传 includeItemsFromAllDrives。"""
+    transport = FakeTransport([
+        _token(),
+        FakeResponse(payload={"id": "channel-1", "resourceId": "r1"}),
+    ])
+    _make_client(transport).watch_changes(
+        page_token="cursor-1",
+        address="https://relay.example.com/hook",
+        channel_id="channel-1",
+        drive_id="drive-1",
+    )
+    params = transport.calls[1]["params"]
+    assert params["driveId"] == "drive-1"
+    assert "includeItemsFromAllDrives" not in params
+
+
+def test_watch_changes_rejects_invalid_channel() -> None:
+    """渠道 ID 超过 64 字符时本地拒绝。"""
+    transport = FakeTransport([_token()])
+    with pytest.raises(GDriveTreeError):
+        _make_client(transport).watch_changes(
+            page_token="cursor-1",
+            address="https://relay.example.com/hook",
+            channel_id="x" * 65,
+        )
+
+
+def test_stop_channel_sends_json_body() -> None:
+    """停止渠道发送 id/resourceId。"""
+    transport = FakeTransport([
+        _token(),
+        FakeResponse(payload={}),
+    ])
+    _make_client(transport).stop_channel(
+        channel_id="channel-1",
+        resource_id="resource-1",
+    )
+    call = transport.calls[1]
+    assert call["method"] == "POST"
+    assert call["url"].endswith("/channels/stop")
+    assert json.loads(call["data"]) == {
+        "id": "channel-1",
+        "resourceId": "resource-1",
+    }
+    assert call["headers"]["Content-Type"].startswith("application/json")

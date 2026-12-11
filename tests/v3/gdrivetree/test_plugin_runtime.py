@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -354,6 +356,154 @@ def test_get_service_respects_switches(plugin_module: Any) -> None:
     assert len(services) == 1
     assert services[0]["id"] == "GDriveTreeArchive"
     assert services[0]["kwargs"]["seconds"] == 180
+
+
+def test_webhook_config_and_service(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """webhook 开关、检查周期与状态 API 生效。"""
+    monkeypatch.setattr(
+        plugin_module.GDriveTree,
+        "_start_webhook_task",
+        lambda self, intent, force=False: True,
+    )
+    instance = _new_plugin(plugin_module, {
+        "enabled": True,
+        "auto_refresh": False,
+        "archive_watch": False,
+        "webhook_enabled": True,
+        "webhook_url": "https://relay.example.com/hook",
+        "webhook_token": "gdrivetree:main",
+        "webhook_expiration_hours": 48,
+        "webhook_renew_before_minutes": 30,
+        "webhook_check_interval_minutes": 10,
+    })
+    services = instance.get_service()
+    assert len(services) == 1
+    assert services[0]["id"] == "GDriveTreeWebhook"
+    assert services[0]["kwargs"]["seconds"] == 600
+    status = instance.api_webhook_status()["data"]
+    assert status["enabled"] is True
+    assert status["url"] == "https://relay.example.com/hook"
+    assert status["token_configured"] is True
+    assert status["expiration_seconds"] == 48 * 3600
+    assert status["renew_before_seconds"] == 30 * 60
+    assert status["has_channel"] is False
+    assert status["last_error"] == ""
+
+
+class _FakeWebhookClient:
+    """记录 changes.watch / channels.stop 调用的客户端替身。"""
+
+    def __init__(self, expiration_ms: int) -> None:
+        self.expiration_ms = expiration_ms
+        self.watch_calls: List[Dict[str, Any]] = []
+        self.stop_calls: List[Dict[str, Any]] = []
+        self.closed = False
+
+    def get_start_page_token(self, **kwargs: Any) -> str:
+        """已有 pageToken 时不应被调用。"""
+        raise AssertionError("不应重新获取 pageToken")
+
+    def watch_changes(self, **kwargs: Any) -> Dict[str, Any]:
+        """返回新的渠道信息。"""
+        self.watch_calls.append(kwargs)
+        return {
+            "id": "new-channel",
+            "resourceId": "new-resource",
+            "resourceUri": "https://www.googleapis.com/drive/v3/changes",
+            "expiration": str(self.expiration_ms),
+        }
+
+    def stop_channel(self, **kwargs: Any) -> None:
+        """记录停止的旧渠道。"""
+        self.stop_calls.append(kwargs)
+
+    def close(self) -> None:
+        """记录关闭。"""
+        self.closed = True
+
+
+def test_webhook_maintain_and_teardown(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """未到期不建客户端；续期保留 pageToken 并停旧渠道；停用清理状态。"""
+    monkeypatch.setattr(
+        plugin_module.GDriveTree,
+        "_start_webhook_task",
+        lambda self, intent, force=False: True,
+    )
+    instance = _new_plugin(plugin_module, {
+        "enabled": True,
+        "auto_refresh": False,
+        "archive_watch": False,
+        "webhook_enabled": True,
+        "webhook_url": "https://relay.example.com/hook",
+        "webhook_token": "gdrivetree:main",
+        "webhook_expiration_hours": 24,
+        "webhook_renew_before_minutes": 60,
+        "webhook_check_interval_minutes": 5,
+    })
+    now_ms = int(time.time() * 1000)
+    fingerprint = plugin_module.config_fingerprint(instance._webhook_settings)
+
+    def _state(expiration_ms: int) -> Dict[str, Any]:
+        return {
+            "channel_id": "old-channel",
+            "resource_id": "old-resource",
+            "resource_uri": "https://www.googleapis.com/drive/v3/changes",
+            "expiration_ms": expiration_ms,
+            "page_token": "cursor-old",
+            "config_fingerprint": fingerprint,
+            "created_at": "t0",
+            "renewed_at": "t0",
+            "last_attempt_at": "t0",
+            "last_error": "",
+        }
+
+    # 未到期：不得读取源配置或构造客户端。
+    instance.save_data(
+        plugin_module.WEBHOOK_STATE_KEY,
+        _state(now_ms + 20 * 3600 * 1000),
+    )
+
+    def _forbidden_client() -> None:
+        raise AssertionError("未到期不应构造客户端")
+
+    instance._new_webhook_client = _forbidden_client
+    instance._maintain_webhook(threading.Event())
+    assert instance.get_data(plugin_module.WEBHOOK_STATE_KEY)["channel_id"] == (
+        "old-channel"
+    )
+
+    # 进入续期窗口：新渠道成功后再停旧渠道，pageToken 保持不变。
+    instance.save_data(
+        plugin_module.WEBHOOK_STATE_KEY,
+        _state(now_ms + 10 * 60 * 1000),
+    )
+    client = _FakeWebhookClient(now_ms + 24 * 3600 * 1000)
+    instance._new_webhook_client = lambda: client
+    instance._maintain_webhook(threading.Event())
+    state = instance.get_data(plugin_module.WEBHOOK_STATE_KEY)
+    assert state["page_token"] == "cursor-old"
+    assert state["channel_id"] == "new-channel"
+    assert state["created_at"] == "t0"
+    assert client.watch_calls and client.watch_calls[0]["page_token"] == (
+        "cursor-old"
+    )
+    assert client.stop_calls and client.stop_calls[0]["channel_id"] == (
+        "old-channel"
+    )
+    assert client.closed is True
+
+    # 停用：停止渠道并清理状态。
+    stop_client = _FakeWebhookClient(0)
+    instance._new_webhook_client = lambda: stop_client
+    instance._teardown_webhook(threading.Event())
+    assert stop_client.stop_calls and stop_client.stop_calls[0]["channel_id"] == (
+        "new-channel"
+    )
+    assert instance.get_data(plugin_module.WEBHOOK_STATE_KEY) is None
 
 
 def test_gdrive_storage_instance_ids_match_by_name(
