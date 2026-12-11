@@ -294,3 +294,36 @@ GDriveStrm 新增 content_mode/path_prefix 配置，支持写入本地挂载路�
 ### Next Steps
 
 - None - task complete
+
+
+## Session 8: GDriveStrm 生效目录过滤实现
+
+**Date**: 2026-12-11
+**Task**: GDriveStrm 生效目录过滤实现
+**Branch**: `main`
+
+### Summary
+
+新增 path_scope 共享前缀解析/匹配，整树与 tree.changed 事件按生效目录过滤，removed 仍清理；补充配置、表单、详情页、README、规范与 99 项测试；已推送 main。
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `c62cf81` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
