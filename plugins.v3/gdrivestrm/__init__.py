@@ -11,6 +11,7 @@ import math
 import queue
 import threading
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Type
@@ -53,6 +54,7 @@ from .strm_mapper import (
     DEFAULT_URL_TEMPLATE,
     DEFAULT_VIDEO_EXTENSIONS,
     build_targets,
+    extension_of,
     parse_extensions,
 )
 from .strm_syncer import StrmRecordData, StrmSyncer, SyncOutcome
@@ -61,7 +63,7 @@ from .strm_notify import (
     collect_notifications,
     parse_source_prefixes,
 )
-from .path_scope import parse_path_prefixes
+from .path_scope import matches_path_prefix, parse_path_prefixes
 from .tree_source import TreeSourceError, probe, read_root_path, read_snapshot
 
 DEFAULT_TREE_PLUGIN = "GDriveTree"
@@ -72,6 +74,8 @@ DEFAULT_SYNC_INTERVAL_MINUTES = 10
 DEFAULT_PAGE_SIZE = 20
 DEFAULT_SOURCE_PLUGIN_ID = "GDriveStorage"
 DEFAULT_METADATA_ENABLED = True
+# 元数据下载期间的进度日志/状态写库间隔（秒）
+METADATA_PROGRESS_SECONDS = 5.0
 COALESCE_SECONDS = 1.0
 MAX_COALESCE_NODES = 5000
 WORKER_JOIN_SECONDS = 5
@@ -240,7 +244,7 @@ class GDriveStrm(_PluginBase):
         "读取 Google Drive 目录树，把视频文件映射为本地 STRM，"
         "并下载 nfo/封面/字幕等元数据；支持目录树事件增量、定时同步与全量同步。"
     )
-    plugin_version = "1.3.0"
+    plugin_version = "1.3.1"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "gdrivestrm_"
@@ -1254,30 +1258,102 @@ class GDriveStrm(_PluginBase):
         if not self._metadata_enabled or not self._metadata_extensions:
             return
         started = time.monotonic()
+        outcome: Optional[MetadataOutcome] = None
+        target_count = 0
+        records = self._load_metadata_records()
+        # 先算目标并立刻落状态，避免详情页在下载期间一直显示上一次的旧统计。
+        if kind in ("full", "diff") and snapshot is not None:
+            targets: Optional[Dict[str, Any]] = build_metadata_targets(
+                snapshot.files,
+                snapshot.root_path,
+                self._metadata_extensions,
+                scopes=self._scope_prefixes,
+            )
+            target_count = len(targets)
+        else:
+            targets = None
+            payload = job.get("payload") or {}
+            added = payload.get("added") or []
+            updated = payload.get("updated") or []
+            removed = payload.get("removed") or []
+            target_count = len(added) + len(updated) + len(removed)
+
+        if target_count == 0:
+            self._log_metadata_zero_targets(kind=kind, snapshot=snapshot)
+
         self._write_metadata_meta(
             status="running",
             last_started_at=datetime.now(),
             last_finished_at=None,
+            target_count=target_count,
+            record_count=len(records),
+            added_count=0,
+            updated_count=0,
+            removed_count=0,
+            skipped_count=0,
+            error_count=0,
+            downloaded_bytes=0,
+            duration_seconds=0.0,
             error="",
         )
-        outcome: Optional[MetadataOutcome] = None
-        target_count = 0
+        logger.info(
+            f"【GDriveStrm】元数据同步开始：类型={kind}，目标 {target_count}，"
+            f"原有记录 {len(records)}，后缀 {len(self._metadata_extensions)} 种，"
+            f"生效目录 {len(self._scope_prefixes)} 个"
+        )
+
+        progress_state = {"log": 0.0, "meta": 0.0}
+
+        def on_progress(info: Dict[str, Any]) -> None:
+            """输出阶段性进度，并按间隔刷新详情页统计。"""
+            now = time.monotonic()
+            done = int(info.get("done") or 0)
+            total = int(info.get("total") or target_count)
+            finished = total > 0 and done >= total
+            elapsed = now - started
+            added = int(info.get("added") or 0)
+            updated = int(info.get("updated") or 0)
+            removed = int(info.get("removed") or 0)
+            if total > 0 and (
+                finished
+                or now - progress_state["log"] >= METADATA_PROGRESS_SECONDS
+            ):
+                logger.info(
+                    f"【GDriveStrm】元数据进度：{done}/{total}"
+                    f"（新增 {added}，更新 {updated}，"
+                    f"跳过 {int(info.get('skipped') or 0)}，"
+                    f"错误 {int(info.get('errors') or 0)}，"
+                    f"下载 {_format_size(info.get('downloaded_bytes'))}，"
+                    f"耗时 {elapsed:.1f}s）"
+                )
+                progress_state["log"] = now
+            if total > 0 and (
+                finished
+                or now - progress_state["meta"] >= METADATA_PROGRESS_SECONDS
+            ):
+                self._write_metadata_meta(
+                    status="running",
+                    target_count=total,
+                    record_count=max(0, len(records) + added - removed),
+                    added_count=added,
+                    updated_count=updated,
+                    removed_count=removed,
+                    skipped_count=int(info.get("skipped") or 0),
+                    error_count=int(info.get("errors") or 0),
+                    downloaded_bytes=int(info.get("downloaded_bytes") or 0),
+                    duration_seconds=round(elapsed, 3),
+                )
+                progress_state["meta"] = now
+
         try:
             syncer = MetadataSyncer(
                 root,
                 _MetadataDownloader(self._get_download_client),
                 cleanup=cleanup,
                 stop_event=stop_event,
+                progress=on_progress,
             )
-            records = self._load_metadata_records()
-            if kind in ("full", "diff") and snapshot is not None:
-                targets = build_metadata_targets(
-                    snapshot.files,
-                    snapshot.root_path,
-                    self._metadata_extensions,
-                    scopes=self._scope_prefixes,
-                )
-                target_count = len(targets)
+            if targets is not None:
                 outcome = syncer.full_sync(targets, records)
             else:
                 payload = job.get("payload") or {}
@@ -1290,7 +1366,6 @@ class GDriveStrm(_PluginBase):
                     records=records,
                     scopes=self._scope_prefixes,
                 )
-                target_count = len(records)
             record_count = self._persist_metadata(outcome)
         except GDriveDownloadAuthError as err:
             logger.warning(f"【GDriveStrm】元数据下载授权失败：{err}")
@@ -1373,6 +1448,32 @@ class GDriveStrm(_PluginBase):
             f"跳过 {outcome.skipped}，错误 {len(outcome.errors)}，"
             f"下载 {_format_size(outcome.downloaded_bytes)}，"
             f"耗时 {duration:.1f}s"
+        )
+
+    def _log_metadata_zero_targets(self, *, kind: str, snapshot: Any) -> None:
+        """目标为 0 时输出目录树后缀分布，直接定位是后缀还是生效目录配错。"""
+        files = list(getattr(snapshot, "files", []) or []) if snapshot else []
+        if not files:
+            logger.warning(
+                f"【GDriveStrm】元数据目标为 0：类型={kind}，"
+                "目录树快照没有文件；请先在 GDriveTree 刷新目录树"
+            )
+            return
+        overall: Counter = Counter()
+        scoped = 0
+        for tree_file in files:
+            suffix = extension_of(tree_file.name or tree_file.path) or "(无后缀)"
+            overall[suffix] += 1
+            if matches_path_prefix(tree_file.path, self._scope_prefixes):
+                scoped += 1
+        top = ", ".join(
+            f"{suffix}:{count}" for suffix, count in overall.most_common(12)
+        )
+        logger.warning(
+            f"【GDriveStrm】元数据目标为 0：类型={kind}，"
+            f"目录树文件 {len(files)}，生效目录内 {scoped}；"
+            f"全树后缀分布 [{top}]；"
+            "请检查「元数据后缀」与「生效目录」"
         )
 
     @staticmethod
@@ -2036,17 +2137,36 @@ class GDriveStrm(_PluginBase):
                 "failed": "失败",
                 "cancelled": "已中止",
             }.get(metadata_meta.get("status") or "idle", "空闲")
+            metadata_target = int(metadata_meta.get("target_count") or 0)
+            metadata_added = int(metadata_meta.get("added_count") or 0)
+            metadata_updated = int(metadata_meta.get("updated_count") or 0)
+            metadata_removed = int(metadata_meta.get("removed_count") or 0)
+            metadata_skipped = int(metadata_meta.get("skipped_count") or 0)
+            metadata_errors = int(metadata_meta.get("error_count") or 0)
+            metadata_done = (
+                metadata_added
+                + metadata_updated
+                + metadata_removed
+                + metadata_skipped
+                + metadata_errors
+            )
+            metadata_progress = (
+                f"进度 {metadata_done}/{metadata_target}；"
+                if metadata_target
+                else ""
+            )
             contents.append(self._alert(
                 "info",
                 f"元数据：{metadata_status}（来源 {self._source_plugin_id}）；"
                 f"后缀 {len(self._metadata_extensions)} 种；"
-                f"目标 {int(metadata_meta.get('target_count') or 0)}，"
+                f"目标 {metadata_target}，"
                 f"记录 {int(metadata_meta.get('record_count') or 0)}；"
-                f"新增 {int(metadata_meta.get('added_count') or 0)}，"
-                f"更新 {int(metadata_meta.get('updated_count') or 0)}，"
-                f"删除 {int(metadata_meta.get('removed_count') or 0)}，"
-                f"跳过 {int(metadata_meta.get('skipped_count') or 0)}，"
-                f"错误 {int(metadata_meta.get('error_count') or 0)}；"
+                f"{metadata_progress}"
+                f"新增 {metadata_added}，"
+                f"更新 {metadata_updated}，"
+                f"删除 {metadata_removed}，"
+                f"跳过 {metadata_skipped}，"
+                f"错误 {metadata_errors}；"
                 f"下载 {_format_size(metadata_meta.get('downloaded_bytes'))}，"
                 f"耗时 {float(metadata_meta.get('duration_seconds') or 0):.1f}s。",
             ))

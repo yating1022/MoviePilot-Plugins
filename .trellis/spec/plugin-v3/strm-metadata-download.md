@@ -67,6 +67,11 @@ MetadataSyncer(root, downloader, *, cleanup=True, max_workers=4,
 - 清理：只删 `metadata_record` 内、源已消失、后缀非 `strm` 的文件；回收空目录；`cleanup=False` 计入 skipped；用户未记录文件不碰。
 - 事件：`added/updated` 按生效目录过滤，`removed` 无条件清理；同 ID 改名先删旧路径；快捷方式用 `download_file_id` 下载、记录保留节点自身 ID。
 - 并发：全量/差量 `max_workers=4`；结果按 `rel_path` 排序后写入；授权失败中止本批，已落盘未记录的文下次按 size 接管（自愈）。
+- 可观测：阶段开始立即写入真实 `target_count` / `record_count` 并输出开始日志；下载期间每 5 秒输出
+  `元数据进度：done/total（新增、更新、跳过、错误、下载流量、耗时）`，并把同一组字段写回
+  `metadata_meta`，详情页显示 `进度 done/target`；`MetadataSyncer` 通过 `progress` 回调上报，
+  回调异常不得影响同步。目标为 0 时必须输出目录树后缀分布与生效目录内文件数，
+  避免用户只看到旧统计而无法定位配置问题。
 - 状态：`metadata_meta` 固定 `id=1`，独立于 `strm_meta`；`/clear` 同时清两张记录表与统计，不删磁盘文件；输出目录/树切换时 `_reset_records` 同时清元数据记录。
 
 ### 4. Validation & Error Matrix
@@ -98,7 +103,7 @@ MetadataSyncer(root, downloader, *, cleanup=True, max_workers=4,
 
 - `test_gdrivestrm_metadata_mapper.py`：默认/空串/剔除 strm、作用域、超长名、快捷方式。
 - `test_gdrivestrm_download.py`：200 流式写盘、401 刷新一次/二次失败、429 重试、5xx 耗尽、非重试状态、stop 前置/中途、max_bytes、临时文件清理、token 瞬时故障重试。
-- `test_gdrivestrm_metadata_syncer.py`：全量、幂等、源变化、缺失重下、无记录同名两条分支、事件 added/updated/removed、同路径换 ID、快捷方式 ID、清理、`cleanup=False`。
+- `test_gdrivestrm_metadata_syncer.py`：全量、幂等、源变化、缺失重下、无记录同名两条分支、事件 added/updated/removed、同路径换 ID、快捷方式 ID、清理、`cleanup=False`、进度回调递增与回调异常隔离。
 - `test_gdrivestrm_runtime.py`：全量下载、幂等与源变化、部分/全部失败、授权失败、关闭开关/空后缀、清理、生效目录、事件新增、`/clear` 清元数据。
 - `test_gdrivestrm_contract.py`：四张表、配置键在归一化/表单 model/默认值、无禁用 import。
 

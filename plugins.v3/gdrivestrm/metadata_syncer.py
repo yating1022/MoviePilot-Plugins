@@ -10,7 +10,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 from .gdrive_download import GDriveDownloadAuthError, GDriveDownloadError
 from .metadata_mapper import (
@@ -70,6 +70,7 @@ class MetadataSyncer:
         cleanup: bool = True,
         max_workers: int = 4,
         stop_event: Optional[threading.Event] = None,
+        progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         """
         :param root: STRM 输出根目录（元数据与 .strm 同根）
@@ -77,12 +78,14 @@ class MetadataSyncer:
         :param cleanup: 是否删除源已消失的记录文件
         :param max_workers: 全量同步的并发下载数
         :param stop_event: 可选停止信号
+        :param progress: 进度回调，收到 done/total/新增/更新/跳过/错误/流量
         """
         self.root = Path(root)
         self.downloader = downloader
         self.cleanup = bool(cleanup)
         self.max_workers = max(1, int(max_workers or 1))
         self.stop_event = stop_event
+        self.progress = progress
 
     # ------------------------------------------------------------------
     # 全量 / 事件
@@ -101,6 +104,8 @@ class MetadataSyncer:
         """
         outcome = MetadataOutcome()
         pending: List[Tuple[MetadataTarget, Optional[MetadataRecordData]]] = []
+        total = len(targets)
+        done = 0
         for relative in sorted(targets):
             if self._stopped(outcome):
                 _sort_outcome(outcome)
@@ -115,11 +120,16 @@ class MetadataSyncer:
                 outcome.errors.append(verdict.error)
             else:
                 pending.append((target, verdict.record))
+                continue
+            done += 1
+            self._emit_progress(done, total, outcome)
         if pending:
-            self._run_downloads(pending, outcome)
+            self._run_downloads(pending, outcome, total, done)
             if outcome.cancelled:
                 _sort_outcome(outcome)
                 return outcome
+        else:
+            self._emit_progress(total, total, outcome)
 
         for relative in sorted(records):
             if relative in targets:
@@ -366,9 +376,10 @@ class MetadataSyncer:
         self,
         pending: List[Tuple[MetadataTarget, Optional[MetadataRecordData]]],
         outcome: MetadataOutcome,
+        total: int = 0,
+        done: int = 0,
     ) -> None:
-        """并发下载待处理目标，结果按 rel_path 排序后写入 outcome。"""
-        results: List[Tuple[str, str, MetadataTarget, Any]] = []
+        """并发下载待处理目标，边完成边更新进度；结果最后统一排序。"""
         executor = ThreadPoolExecutor(
             max_workers=min(self.max_workers, max(1, len(pending)))
         )
@@ -381,36 +392,61 @@ class MetadataSyncer:
                 futures[future] = (target, record)
             for future in as_completed(futures):
                 target, record = futures[future]
+                done += 1
                 try:
                     written = future.result()
                 except InterruptedError:
                     outcome.cancelled = True
+                    self._emit_progress(done, total, outcome)
                     continue
                 except GDriveDownloadAuthError:
+                    self._emit_progress(done, total, outcome)
                     raise
                 except GDriveDownloadError as err:
-                    results.append(
-                        ("error", str(err), target, record)
-                    )
+                    outcome.errors.append(f"{target.rel_path}: {err}")
+                    self._emit_progress(done, total, outcome)
                     continue
                 except Exception as err:  # pragma: no cover - 防御性兜底
-                    results.append(("error", f"下载失败 {err}", target, record))
+                    outcome.errors.append(
+                        f"{target.rel_path}: 下载失败 {err}"
+                    )
+                    self._emit_progress(done, total, outcome)
                     continue
-                results.append(("done", written, target, record))
+                data = self._record_data(target)
+                if record is None:
+                    outcome.added.append(data)
+                else:
+                    outcome.updated.append(data)
+                outcome.downloaded_bytes += int(written or 0)
+                self._emit_progress(done, total, outcome)
         finally:
             executor.shutdown(wait=True)
-        for kind, payload, target, record in sorted(
-            results, key=lambda item: item[2].rel_path
-        ):
-            if kind == "error":
-                outcome.errors.append(f"{target.rel_path}: {payload}")
-                continue
-            data = self._record_data(target)
-            if record is None:
-                outcome.added.append(data)
-            else:
-                outcome.updated.append(data)
-            outcome.downloaded_bytes += int(payload or 0)
+
+    def _emit_progress(
+        self,
+        done: int,
+        total: int,
+        outcome: MetadataOutcome,
+    ) -> None:
+        """把当前进度交给调用方；回调异常不影响同步。"""
+        if self.progress is None:
+            return
+        try:
+            self.progress(
+                {
+                    "done": int(done),
+                    "total": int(total),
+                    "added": len(outcome.added),
+                    "updated": len(outcome.updated),
+                    "removed": len(outcome.removed),
+                    "skipped": outcome.skipped,
+                    "errors": len(outcome.errors),
+                    "downloaded_bytes": outcome.downloaded_bytes,
+                    "cancelled": outcome.cancelled,
+                }
+            )
+        except Exception:  # pragma: no cover - 进度回调不能拖垮同步
+            return
 
     def _download_one(self, target: MetadataTarget) -> int:
         """下载单个目标，返回写入字节数。"""
@@ -592,9 +628,10 @@ class MetadataSyncer:
 
 
 def _sort_outcome(outcome: MetadataOutcome) -> None:
-    """按 rel_path 稳定排序新增/更新结果。"""
+    """按 rel_path 稳定排序新增/更新结果，错误也排序保证测试稳定。"""
     outcome.added.sort(key=lambda item: item.rel_path)
     outcome.updated.sort(key=lambda item: item.rel_path)
+    outcome.errors.sort()
 
 
 def _is_file_node(node: Any) -> bool:

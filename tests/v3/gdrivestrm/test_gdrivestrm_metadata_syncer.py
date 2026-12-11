@@ -449,3 +449,49 @@ def test_apply_changes_uses_shortcut_download_id(tmp_path: Path) -> None:
     )
     assert downloader.calls[0]["file_id"] == "real"
     assert records["A/poster.jpg"].source_file_id == "shortcut"
+
+
+def test_progress_callback_reports_done_and_total(tmp_path: Path) -> None:
+    """下载期间按完成数回调进度，最后一次 done 等于 total。"""
+    root = tmp_path / "out"
+    downloader = FakeDownloader(
+        {"f1": b"111", "f2": b"222", "f3": b"333"}
+    )
+    events: List[Dict[str, Any]] = []
+    syncer = syncer_module.MetadataSyncer(
+        root, downloader, progress=events.append
+    )
+    targets = {
+        "A/a.nfo": _target("A/a.nfo", file_id="f1", size=3),
+        "A/b.nfo": _target("A/b.nfo", file_id="f2", size=3),
+        "A/c.nfo": _target("A/c.nfo", file_id="f3", size=3),
+    }
+    outcome = syncer.full_sync(targets, {})
+
+    assert len(outcome.added) == 3
+    assert events, "应有进度回调"
+    assert events[-1]["done"] == 3
+    assert events[-1]["total"] == 3
+    assert events[-1]["added"] == 3
+    assert events[-1]["downloaded_bytes"] == 9
+    done_values = [event["done"] for event in events]
+    assert done_values == sorted(done_values)
+
+
+def test_progress_callback_errors_do_not_break_sync(tmp_path: Path) -> None:
+    """进度回调自身异常不能拖垮同步。"""
+    root = tmp_path / "out"
+    downloader = FakeDownloader({"f1": b"111"})
+
+    def broken(_: Dict[str, Any]) -> None:
+        raise RuntimeError("progress boom")
+
+    syncer = syncer_module.MetadataSyncer(
+        root, downloader, progress=broken
+    )
+    outcome = syncer.full_sync(
+        {"A/a.nfo": _target("A/a.nfo", file_id="f1", size=3)},
+        {},
+    )
+    assert [item.rel_path for item in outcome.added] == ["A/a.nfo"]
+
