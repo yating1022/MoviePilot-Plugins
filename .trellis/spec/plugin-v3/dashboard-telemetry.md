@@ -10,7 +10,7 @@
 - 需要回答「最近一次入树是什么时候、怎么入的、为什么触发」；
 - 需要在不改数据库表结构的前提下保存最近运行记录。
 
-证据基线：`plugins.v3/gdrivetree` v1.4.0、MoviePilot V3.1.8、Vuetify 3.7.3。
+证据基线：`plugins.v3/gdrivetree` v1.4.1、MoviePilot V3.1.8、Vuetify 3.7.3。
 
 ## 2. 有界遥测日志
 
