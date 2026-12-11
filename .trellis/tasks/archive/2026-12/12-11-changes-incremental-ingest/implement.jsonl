@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/plugin-v3/index.md", "reason": "插件层规范入口，确认增量入树符合宿主边界"}
+{"file": ".trellis/spec/plugin-v3/plugin-database-and-config-sharing.md", "reason": "插件自有表、快照事务与增量写库约定"}
+{"file": ".trellis/spec/plugin-v3/cross-plugin-events.md", "reason": "增量结果发送 tree.changed 的载荷与上限"}
+{"file": ".trellis/spec/plugin-v3/webhook-subscription.md", "reason": "pageToken 语义与不得覆盖订阅 token 的依据"}
+{"file": ".trellis/spec/plugin-v3/kafka-change-consumer.md", "reason": "增量游标、changes.list、树更新与回退契约"}
+{"file": ".trellis/tasks/12-11-kafka-change-consumer/research/kafka-notification-contract.md", "reason": "消息携带的 pageToken、sync 语义与一次通知多条变更"}
