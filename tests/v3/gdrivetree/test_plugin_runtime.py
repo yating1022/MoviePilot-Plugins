@@ -808,6 +808,51 @@ def test_requirements_declare_kafka_python() -> None:
     assert "kafka-python" in text.lower()
 
 
+def test_debug_logs_tree_paths(plugin_module: Any) -> None:
+    """DEBUG 日志逐条输出入树/更新的路径与 fileId。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    plugin_module.logger.messages.clear()
+    _apply_changes(instance, [
+        _change("f2", name="b.mkv", parents=["d1"], size="20"),
+    ])
+    text = "\n".join(plugin_module.logger.messages)
+    assert "changes 入树：/Movies/b.mkv [f2]" in text
+    assert "文件，20 bytes" in text
+
+    plugin_module.logger.messages.clear()
+    _apply_changes(instance, [_change("f1", removed=True)])
+    text = "\n".join(plugin_module.logger.messages)
+    assert "changes 移除：/Movies/a.mkv [f1]" in text
+
+
+def test_debug_logs_are_capped(plugin_module: Any) -> None:
+    """DEBUG 明细超过上限时输出省略提示。"""
+    instance = _new_plugin(plugin_module)
+    plugin_module.logger.messages.clear()
+    nodes = [
+        plugin_module.TreeNodeData(
+            file_id=f"f{index}",
+            parent_file_id="root",
+            name=f"{index}.mkv",
+            mime_type="video/x-matroska",
+            is_dir=False,
+            size=1,
+            modified_time=0.0,
+            created_time=0.0,
+            path=f"/{index}.mkv",
+            depth=1,
+            md5="",
+            trashed=False,
+            shortcut_target_id="",
+        )
+        for index in range(plugin_module.DEBUG_NODE_LOG_LIMIT + 5)
+    ]
+    instance._log_tree_debug("test", added=nodes)
+    text = "\n".join(plugin_module.logger.messages)
+    assert "明细其余 5 条已省略" in text
+
+
 def test_page_number_is_corrected(plugin_module: Any) -> None:
     """页码超过总页数时回退到最后一页。"""
     instance = _new_plugin(plugin_module)

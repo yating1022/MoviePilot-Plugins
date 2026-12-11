@@ -102,6 +102,7 @@ KAFKA_STATUS_KEY = "kafka_status"
 CHANGES_CURSOR_KEY = "changes_cursor"
 ARCHIVE_MAX_RETRIES = 3
 ARCHIVE_SCAN_LIMIT = 50
+DEBUG_NODE_LOG_LIMIT = 200
 
 
 class _ChangesFallbackRequired(Exception):
@@ -361,7 +362,7 @@ class GDriveTree(_PluginBase):
         "复用 Google Drive 存储插件的授权配置，一次性拉取文件元数据并在本地建树，"
         "把指定根目录的目录树持久化到插件自有数据库，支持手动和定时刷新。"
     )
-    plugin_version = "1.3.1"
+    plugin_version = "1.3.2"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "gdrivetree_"
@@ -1696,11 +1697,15 @@ class GDriveTree(_PluginBase):
                     session, node, now, added, updated,
                 )
             session.commit()
-        return (
-            self._dedupe_nodes(added),
-            self._dedupe_nodes(updated),
-            removed,
+        added = self._dedupe_nodes(added)
+        updated = self._dedupe_nodes(updated)
+        self._log_tree_debug(
+            "changes",
+            added=added,
+            updated=updated,
+            removed=removed,
         )
+        return added, updated, removed
 
     def _resolve_change_parent(
         self,
@@ -2820,6 +2825,7 @@ class GDriveTree(_PluginBase):
                     updated.append(node)
             session.commit()
         if added or updated:
+            self._log_tree_debug("archive", added=added, updated=updated)
             self._publish_tree_change(
                 change_from_nodes("archive", added=added, updated=updated)
             )
@@ -2981,6 +2987,55 @@ class GDriveTree(_PluginBase):
         cls = type(self)
         return str(getattr(cls, "plugin_instance_id", "") or cls.__name__)
 
+    def _log_tree_debug(
+        self,
+        scope: str,
+        *,
+        added: Iterable[TreeNodeData] = (),
+        updated: Iterable[TreeNodeData] = (),
+        removed: Iterable[Tuple[str, str]] = (),
+    ) -> None:
+        """
+        DEBUG 级别输出本次实际入树/更新/删除的节点。
+
+        INFO 汇总日志保持不变；宿主把插件日志级别切到 DEBUG 后，
+        这里会逐条列出路径与 fileId，便于确认哪些文件被处理。
+        单次最多输出 ``DEBUG_NODE_LOG_LIMIT`` 条，避免全量刷新刷爆日志。
+        """
+        added_list = list(added)
+        updated_list = list(updated)
+        removed_list = list(removed)
+        total = len(added_list) + len(updated_list) + len(removed_list)
+        if total <= 0:
+            return
+        logger.debug(
+            f"【GDriveTree】{scope} 明细：新增={len(added_list)}，"
+            f"更新={len(updated_list)}，删除={len(removed_list)}"
+        )
+        shown = 0
+        for node in added_list[:DEBUG_NODE_LOG_LIMIT]:
+            logger.debug(
+                f"【GDriveTree】{scope} 入树：{node.path} "
+                f"[{node.file_id}]（{'目录' if node.is_dir else '文件'}，"
+                f"{node.size} bytes）"
+            )
+            shown += 1
+        for node in updated_list[:DEBUG_NODE_LOG_LIMIT]:
+            logger.debug(
+                f"【GDriveTree】{scope} 更新：{node.path} "
+                f"[{node.file_id}]（{'目录' if node.is_dir else '文件'}）"
+            )
+            shown += 1
+        for file_id, path in removed_list[:DEBUG_NODE_LOG_LIMIT]:
+            logger.debug(
+                f"【GDriveTree】{scope} 移除：{path} [{file_id}]"
+            )
+            shown += 1
+        if total > shown:
+            logger.debug(
+                f"【GDriveTree】{scope} 明细其余 {total - shown} 条已省略"
+            )
+
     def _publish_tree_change(self, change: TreeChangeSet) -> None:
         """把目录树变化定向通知 STRM 插件；通知失败不影响刷新。"""
         if not self._enabled:
@@ -3023,6 +3078,8 @@ class GDriveTree(_PluginBase):
             change = self._save_snapshot_replace(
                 rows, stats, root, source, pages, duration, now
             )
+            # 全量替换成功后再输出明细，避免失败时误报已入树。
+            self._log_tree_debug("refresh-full", added=nodes)
         if change.full or change.node_count:
             self._publish_tree_change(change)
         else:
@@ -3199,6 +3256,12 @@ class GDriveTree(_PluginBase):
         logger.info(
             f"【GDriveTree】增量写库：删除={len(missing)}，插入={len(inserts)}，"
             f"更新={len(updates)}，未变化={len(rows) - len(inserts) - len(updates)}"
+        )
+        self._log_tree_debug(
+            "refresh",
+            added=added_nodes,
+            updated=updated_nodes,
+            removed=removed,
         )
         return change_from_nodes(
             "refresh",

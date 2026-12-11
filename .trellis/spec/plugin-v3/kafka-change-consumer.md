@@ -111,7 +111,13 @@ supportsAllDrives=true, includeItemsFromAllDrives=true, spaces=drive
 - 消费者线程在 `init_plugin` 启动、`stop_service` 停止；调度器每 60 秒守护重启。
 - Kafka 密码不写入插件数据、不写入日志。
 
-## 10. 验收
+## 10. 日志级别
+
+- INFO：刷新/归档/Kafka 增量只输出汇总计数。
+- DEBUG：逐条输出本次入树、更新、删除的节点路径与 `file_id`；单次最多 200 条，超出后提示省略数量。
+- 通过宿主的插件日志级别设置切换，不新增配置项。
+
+## 11. 验收
 
 - 新增/修改/删除/移动/重命名/回收站变化正确反映到 `tree_node`。
 - 一次通知只触发一次同步；失败不提交 offset。
