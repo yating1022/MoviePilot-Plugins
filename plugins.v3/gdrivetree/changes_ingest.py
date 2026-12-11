@@ -26,6 +26,10 @@ CURSOR_FIELDS = (
     "last_sync_at",
     "last_error",
     "last_change_count",
+    "last_added",
+    "last_updated",
+    "last_removed",
+    "last_skip_counts",
 )
 
 
@@ -37,6 +41,10 @@ def empty_cursor() -> Dict[str, Any]:
         "last_sync_at": "",
         "last_error": "",
         "last_change_count": 0,
+        "last_added": 0,
+        "last_updated": 0,
+        "last_removed": 0,
+        "last_skip_counts": {},
     }
 
 
@@ -51,7 +59,19 @@ def parse_cursor(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         return cursor
     for key in CURSOR_FIELDS:
-        if key == "last_change_count":
+        if key == "last_skip_counts":
+            counts = raw.get(key)
+            if isinstance(counts, dict):
+                cursor[key] = {
+                    str(reason): max(0, int(value or 0))
+                    for reason, value in counts.items()
+                }
+        elif key in (
+            "last_change_count",
+            "last_added",
+            "last_updated",
+            "last_removed",
+        ):
             try:
                 cursor[key] = max(0, int(raw.get(key) or 0))
             except (TypeError, ValueError):
@@ -116,6 +136,8 @@ def merge_cursor(
     *,
     page_token: Optional[str] = None,
     change_count: Optional[int] = None,
+    applied: Optional[Dict[str, int]] = None,
+    skip_counts: Optional[Dict[str, int]] = None,
     error: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
@@ -123,7 +145,9 @@ def merge_cursor(
 
     :param cursor: 原游标
     :param page_token: 新的 pageToken；None 表示保持不变
-    :param change_count: 本次应用变更数
+    :param change_count: 本次拉取的变更条数
+    :param applied: 本次实际应用数量，键为 added/updated/removed
+    :param skip_counts: 本次跳过原因统计
     :param error: 错误文本；None 表示清空
     :return: 新游标
     """
@@ -133,6 +157,14 @@ def merge_cursor(
         merged["last_sync_at"] = now_text()
     if change_count is not None:
         merged["last_change_count"] = max(0, int(change_count))
+    if applied is not None:
+        for key in ("added", "updated", "removed"):
+            merged[f"last_{key}"] = max(0, int(applied.get(key) or 0))
+    if skip_counts is not None:
+        merged["last_skip_counts"] = {
+            str(reason): max(0, int(value or 0))
+            for reason, value in skip_counts.items()
+        }
     if error is not None:
         merged["last_error"] = str(error or "")[:500]
     merged["updated_at"] = now_text()

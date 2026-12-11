@@ -168,6 +168,14 @@ self._publish_tree_change(change)  # 内部写 strm_status
 
 `_run_changes_ingest()` 成功写游标后：
 
+- `_log_changes_received()`：INFO 输出 `changes.list` 条数与前 20 条变更摘要
+  （changeType/fileId/removed/name/mimeType/parents/trashed），DEBUG 可看前 200 条。
+- `_apply_changes(..., stats=skip_stats)`：统计 `non_file` / `no_file` / `no_id` /
+  `outside_root` / `not_in_tree` / `unchanged` / `invalid_node` / `invalid_payload`。
+- `merge_cursor(..., applied=..., skip_counts=...)`：把 `last_added` / `last_updated` /
+  `last_removed` / `last_skip_counts` 写入 `changes_cursor`，供仪表盘展示。
+- INFO 日志输出“变更/新增/更新/删除 + 跳过原因”。
+
 ```python
 detail = f"Kafka 通知 topic={self._kafka_settings.topic}"
 channel = str(notification.get("channel_id") or "")

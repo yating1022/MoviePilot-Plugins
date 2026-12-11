@@ -59,6 +59,10 @@ pytest tests/v3/gdrivetree/test_telemetry.py -q
   - `detail`：手动/定时/回退的说明。
 - [ ] `_run_refresh()` 失败/取消只更新 `tree_meta.error`，不写入 `ingest_status`。
 - [ ] `_run_changes_ingest()` 有变更时记录 `trigger="changes"`，detail 带 topic 与 channel 前缀；空变更不写事件，失败只更新游标错误。
+- [ ] 新增 `_log_changes_received()`：INFO 输出拉取条数与前 20 条变更摘要，DEBUG 可看前 200 条。
+- [ ] `_apply_changes(..., stats=...)` 统计 `non_file/no_file/no_id/outside_root/not_in_tree/unchanged/invalid_node/invalid_payload`。
+- [ ] `changes_cursor` 增加 `last_added` / `last_updated` / `last_removed` / `last_skip_counts`；`merge_cursor` 支持 `applied` 与 `skip_counts`。
+- [ ] 仪表盘「增量同步」卡片增加「本次应用」与「跳过原因」。
 - [ ] `_upsert_nodes(nodes, *, detail="")` 记录 `trigger="archive"`；更新 `scan_archive()` 与 `_handle_event_target()` 的调用。
 - [ ] `api_clear()` 记录 `trigger="clear"` 事件。
 - [ ] 新增 `_latest_tree_nodes(limit=20)`：`recent_nodes` 为空时按 `created_at desc` 回退查询，`trigger=history`、`action=existing`。
@@ -149,6 +153,8 @@ pytest tests/v3/gdrivetree/test_plugin_runtime.py -q
   - 将 monkeypatch 的 `start_refresh` lambda 改为接受 `trigger="manual"`。
   - 新增：手动/定时/回退触发来源。
   - 新增：失败刷新不写入入树事件，`meta.error` 可见。
+  - 新增：范围外变更写入 `last_skip_counts.outside_root`，日志包含跳过原因。
+  - 新增：INFO 日志输出变更摘要（fileId/name/parents）。
   - 新增：STRM 开启/关闭时 `strm_status` 写入差异。
   - 新增：归档 `_upsert_nodes(detail=...)` 事件。
   - 新增：Kafka 变更事件。

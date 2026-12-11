@@ -51,6 +51,17 @@ ACTION_LABELS: Dict[str, str] = {
     "existing": "已在树中",
 }
 
+SKIP_REASON_LABELS: Dict[str, str] = {
+    "non_file": "非文件变更",
+    "no_file": "缺少文件元数据",
+    "no_id": "缺少文件 ID",
+    "outside_root": "不在树根范围",
+    "not_in_tree": "不在目录树中",
+    "unchanged": "字段未变化",
+    "invalid_node": "无效节点",
+    "invalid_payload": "无效载荷",
+}
+
 SCHEDULER_RESULT_LABELS: Dict[str, str] = {
     "started": "已启动",
     "busy": "正在运行",
@@ -83,6 +94,12 @@ def action_label(action: Any) -> str:
     """返回节点动作的中文标签。"""
     value = str(action or "added")
     return ACTION_LABELS.get(value, value)
+
+
+def skip_reason_label(reason: Any) -> str:
+    """返回变更跳过原因的中文标签。"""
+    value = str(reason or "")
+    return SKIP_REASON_LABELS.get(value, value or "-")
 
 
 def scheduler_result_label(result: Any) -> str:

@@ -68,6 +68,7 @@ from .tree_builder import (
 from .telemetry import (
     INGEST_STATUS_KEY,
     SCHEDULER_STATUS_KEY,
+    SKIP_REASON_LABELS,
     STRM_STATUS_KEY,
     append_ingest_event,
     append_recent_entries,
@@ -121,6 +122,7 @@ CHANGES_CURSOR_KEY = "changes_cursor"
 ARCHIVE_MAX_RETRIES = 3
 ARCHIVE_SCAN_LIMIT = 50
 DEBUG_NODE_LOG_LIMIT = 200
+CHANGE_LOG_LIMIT = 20
 
 
 class _ChangesFallbackRequired(Exception):
@@ -1592,6 +1594,7 @@ class GDriveTree(_PluginBase):
                 max_pages=settings.max_changes_pages,
                 stop_event=stop_event,
             )
+            self._log_changes_received(changes, notification)
             if len(changes) > settings.max_changes:
                 raise _ChangesFallbackRequired(
                     f"单次变更数 {len(changes)} 超过上限 {settings.max_changes}"
@@ -1603,14 +1606,21 @@ class GDriveTree(_PluginBase):
             root_path = normalize_root_path(
                 meta.get("root_path") or source.get("root_path") or "/"
             )
+            skip_stats: Dict[str, int] = {}
             added, updated, removed = self._apply_changes(
-                client, changes, root_id, root_path,
+                client, changes, root_id, root_path, stats=skip_stats,
             )
             self._recount_meta()
             self._save_changes_cursor(merge_cursor(
                 cursor,
                 page_token=new_token,
                 change_count=len(changes),
+                applied={
+                    "added": len(added),
+                    "updated": len(updated),
+                    "removed": len(removed),
+                },
+                skip_counts=skip_stats,
                 error="",
             ))
             change_set = change_from_nodes(
@@ -1627,7 +1637,8 @@ class GDriveTree(_PluginBase):
                 self._publish_tree_change(change_set)
             logger.info(
                 f"【GDriveTree】增量入树完成：变更={len(changes)}，"
-                f"新增={len(added)}，更新={len(updated)}，删除={len(removed)}"
+                f"新增={len(added)}，更新={len(updated)}，删除={len(removed)}；"
+                f"跳过原因：{self._format_skip_stats(skip_stats)}"
             )
             return True
         except GDriveTreeCancelled:
@@ -1684,8 +1695,9 @@ class GDriveTree(_PluginBase):
         changes: List[Dict[str, Any]],
         root_id: str,
         root_path: str,
+        stats: Optional[Dict[str, int]] = None,
     ) -> Tuple[List[TreeNodeData], List[TreeNodeData], List[Tuple[str, str]]]:
-        """在单事务内应用一批变更。"""
+        """在单事务内应用一批变更；``stats`` 用于统计跳过原因。"""
         added: List[TreeNodeData] = []
         updated: List[TreeNodeData] = []
         removed: List[Tuple[str, str]] = []
@@ -1693,22 +1705,32 @@ class GDriveTree(_PluginBase):
         with self._session() as session:
             for change in changes:
                 if not isinstance(change, dict):
+                    self._bump_stat(stats, "invalid_payload")
                     continue
                 if str(change.get("changeType") or "") != "file":
+                    self._bump_stat(stats, "non_file")
                     continue
                 file_id = str(change.get("fileId") or "").strip()
                 if bool(change.get("removed")):
                     if file_id:
-                        self._remove_change_node(session, file_id, removed)
+                        self._remove_change_node(
+                            session, file_id, removed, stats=stats,
+                        )
+                    else:
+                        self._bump_stat(stats, "no_id")
                     continue
                 raw = change_file(change)
                 if not isinstance(raw, dict):
+                    self._bump_stat(stats, "no_file")
                     continue
                 node_id = str(raw.get("id") or file_id).strip()
                 if not node_id:
+                    self._bump_stat(stats, "no_id")
                     continue
                 if is_change_removal(change, include_trashed=self._include_trashed):
-                    self._remove_change_node(session, node_id, removed)
+                    self._remove_change_node(
+                        session, node_id, removed, stats=stats,
+                    )
                     continue
                 if node_id == root_id:
                     raise _ChangesFallbackRequired("根节点自身发生变化")
@@ -1721,7 +1743,11 @@ class GDriveTree(_PluginBase):
                 if resolved is None:
                     # 不在当前目录树根范围内；若节点曾在本树中，说明已被移出根范围。
                     if self._find_change_row(session, node_id) is not None:
-                        self._remove_change_node(session, node_id, removed)
+                        self._remove_change_node(
+                            session, node_id, removed, stats=stats,
+                        )
+                    else:
+                        self._bump_stat(stats, "outside_root")
                     continue
                 parent_path, parent_id, parent_depth = resolved
                 node = node_from_file(
@@ -1731,9 +1757,10 @@ class GDriveTree(_PluginBase):
                     depth=parent_depth + 1,
                 )
                 if node is None:
+                    self._bump_stat(stats, "invalid_node")
                     continue
                 self._upsert_change_node(
-                    session, node, now, added, updated,
+                    session, node, now, added, updated, stats=stats,
                 )
             session.commit()
         added = self._dedupe_nodes(added)
@@ -1745,6 +1772,12 @@ class GDriveTree(_PluginBase):
             removed=removed,
         )
         return added, updated, removed
+
+    @staticmethod
+    def _bump_stat(stats: Optional[Dict[str, int]], reason: str) -> None:
+        """累加跳过原因统计。"""
+        if stats is not None:
+            stats[reason] = int(stats.get(reason, 0)) + 1
 
     def _resolve_change_parent(
         self,
@@ -1844,6 +1877,7 @@ class GDriveTree(_PluginBase):
         now: datetime,
         added: List[TreeNodeData],
         updated: List[TreeNodeData],
+        stats: Optional[Dict[str, int]] = None,
     ) -> None:
         """按 file_id 新增或更新节点；目录路径变化时重写后代。"""
         row = self._find_change_row(session, node.file_id)
@@ -1852,6 +1886,7 @@ class GDriveTree(_PluginBase):
             added.append(node)
             return
         if not self._node_changed(row, node):
+            self._bump_stat(stats, "unchanged")
             return
         old_path = str(row.path or "")
         old_depth = int(row.depth or 0)
@@ -1903,10 +1938,12 @@ class GDriveTree(_PluginBase):
         session: Any,
         file_id: str,
         removed: List[Tuple[str, str]],
+        stats: Optional[Dict[str, int]] = None,
     ) -> None:
         """删除节点及其子树。"""
         rows = self._collect_subtree(session, file_id)
         if not rows:
+            self._bump_stat(stats, "not_in_tree")
             return
         ids = [int(row.id) for row in rows]
         for row in rows:
@@ -3102,6 +3139,82 @@ class GDriveTree(_PluginBase):
             logger.debug(
                 f"【GDriveTree】{scope} 明细其余 {total - shown} 条已省略"
             )
+
+    def _log_changes_received(
+        self,
+        changes: List[Dict[str, Any]],
+        notification: Any = None,
+    ) -> None:
+        """输出本次拉取到的变更明细，便于确认 Kafka 通知到底带了什么。"""
+        topic = self._kafka_settings.topic or "-"
+        channel = ""
+        if isinstance(notification, dict):
+            channel = str(notification.get("channel_id") or "")
+        prefix = f"Kafka 通知 topic={topic}"
+        if channel:
+            prefix += f"，channel={channel[:8]}"
+        if not changes:
+            logger.info(f"【GDriveTree】{prefix}：changes.list 返回 0 条变更")
+            return
+        logger.info(
+            f"【GDriveTree】{prefix}：changes.list 返回 {len(changes)} 条变更"
+        )
+        for index, change in enumerate(changes[:CHANGE_LOG_LIMIT], 1):
+            logger.info(
+                f"【GDriveTree】变更 #{index}：{self._describe_change(change)}"
+            )
+        if len(changes) > CHANGE_LOG_LIMIT:
+            logger.info(
+                f"【GDriveTree】其余 {len(changes) - CHANGE_LOG_LIMIT} 条变更"
+                "已省略（DEBUG 可查看前 200 条）"
+            )
+            for index, change in enumerate(
+                changes[CHANGE_LOG_LIMIT:CHANGE_LOG_LIMIT + 200],
+                CHANGE_LOG_LIMIT + 1,
+            ):
+                logger.debug(
+                    f"【GDriveTree】变更 #{index}：{self._describe_change(change)}"
+                )
+
+    @staticmethod
+    def _describe_change(change: Any) -> str:
+        """把 Change 对象压缩成一行日志文本。"""
+        if not isinstance(change, dict):
+            return "无效载荷"
+        kind = str(change.get("changeType") or "-")
+        file_id = str(change.get("fileId") or "-")
+        removed = bool(change.get("removed"))
+        raw = change.get("file")
+        if not isinstance(raw, dict):
+            return f"changeType={kind} fileId={file_id} removed={removed} file=-"
+        name = str(raw.get("name") or "-")[:120]
+        mime = str(raw.get("mimeType") or "-")[:80]
+        parents = raw.get("parents") or []
+        if isinstance(parents, (list, tuple)):
+            parent_text = ",".join(str(item) for item in parents if item)
+        else:
+            parent_text = str(parents)
+        trashed = bool(raw.get("trashed"))
+        return (
+            f"changeType={kind} fileId={file_id} removed={removed} "
+            f"name={name} mime={mime} parents=[{parent_text[:200]}] "
+            f"trashed={trashed}"
+        )
+
+    @staticmethod
+    def _format_skip_stats(stats: Optional[Dict[str, int]]) -> str:
+        """格式化跳过原因统计。"""
+        if not stats:
+            return "无"
+        parts: List[str] = []
+        for reason, label in SKIP_REASON_LABELS.items():
+            count = int(stats.get(reason, 0) or 0)
+            if count > 0:
+                parts.append(f"{label}={count}")
+        for reason, count in stats.items():
+            if reason not in SKIP_REASON_LABELS and int(count or 0) > 0:
+                parts.append(f"{reason}={int(count)}")
+        return "，".join(parts) if parts else "无"
 
     def _load_ingest_status(self) -> Dict[str, Any]:
         """读取入树监控日志；失败时返回空状态。"""

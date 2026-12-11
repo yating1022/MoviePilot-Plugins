@@ -100,6 +100,28 @@
 8. 读-改-写必须用独立 `threading.Lock` 串行化；写入失败只记日志，不影响主流程。
 9. 所有字符串按上限截断（路径 1024、详情 512、错误 500、file_id 128）。
 
+### 2.1.1 增量变更日志与跳过原因
+
+- 收到 Kafka 通知后，INFO 日志输出 `changes.list` 返回条数及前 20 条变更摘要
+  （`changeType`、`fileId`、`removed`、`name`、`mimeType`、`parents`、`trashed`）；
+  超过 20 条时省略，DEBUG 可查看前 200 条。
+- 应用后输出 `变更=N，新增/更新/删除` 与跳过原因统计。
+- 跳过原因枚举必须稳定：
+
+| reason | 标签 |
+| --- | --- |
+| `non_file` | 非文件变更 |
+| `no_file` | 缺少文件元数据 |
+| `no_id` | 缺少文件 ID |
+| `outside_root` | 不在树根范围 |
+| `not_in_tree` | 不在目录树中 |
+| `unchanged` | 字段未变化 |
+| `invalid_node` | 无效节点 |
+| `invalid_payload` | 无效载荷 |
+
+- `changes_cursor` 增加 `last_added` / `last_updated` / `last_removed` / `last_skip_counts`，
+  仪表盘「增量同步」卡片展示「本次应用」与「跳过原因」。
+
 ### 2.2 `strm_status`
 
 ```json

@@ -53,6 +53,24 @@ def test_cursor_parse_and_merge() -> None:
     assert merged["page_token"] == "t2"
     assert merged["last_change_count"] == 5
     assert merged["last_sync_at"]
+    stats = parse_cursor({
+        "last_added": "2",
+        "last_updated": 1,
+        "last_skip_counts": {"outside_root": "3", "unchanged": 0},
+    })
+    assert stats["last_added"] == 2
+    assert stats["last_updated"] == 1
+    assert stats["last_skip_counts"] == {"outside_root": 3, "unchanged": 0}
+    merged = merge_cursor(
+        cursor,
+        page_token="t3",
+        change_count=1,
+        applied={"added": 0, "updated": 0, "removed": 0},
+        skip_counts={"outside_root": 1},
+        error="",
+    )
+    assert merged["last_added"] == 0
+    assert merged["last_skip_counts"] == {"outside_root": 1}
 
 
 def test_node_from_file_file_and_folder() -> None:

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from .telemetry import SKIP_REASON_LABELS
+
 STATUS_LABELS = {
     "idle": "空闲",
     "running": "刷新中",
@@ -566,6 +568,30 @@ def _kafka_card(snapshot: Dict[str, Any]) -> dict:
     )
 
 
+def _format_skip_counts(raw: Any) -> str:
+    """把跳过原因统计格式化为中文文本。"""
+    if not isinstance(raw, dict):
+        return "-"
+    parts: List[str] = []
+    for reason, label in SKIP_REASON_LABELS.items():
+        try:
+            count = int(raw.get(reason) or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if count > 0:
+            parts.append(f"{label} {count}")
+    for reason, value in raw.items():
+        if reason in SKIP_REASON_LABELS:
+            continue
+        try:
+            count = int(value or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if count > 0:
+            parts.append(f"{reason} {count}")
+    return "，".join(parts) if parts else "无"
+
+
 def _changes_card(snapshot: Dict[str, Any]) -> dict:
     """增量同步卡片。"""
     changes = snapshot.get("changes") or {}
@@ -582,6 +608,13 @@ def _changes_card(snapshot: Dict[str, Any]) -> dict:
         _row("游标", "已保存" if status.get("page_token") else "未建立"),
         _row("最近同步", str(status.get("last_sync_at") or "-")),
         _row("最近变更", f"{int(status.get('last_change_count') or 0)} 条"),
+        _row(
+            "本次应用",
+            f"新增 {int(status.get('last_added') or 0)} · "
+            f"更新 {int(status.get('last_updated') or 0)} · "
+            f"删除 {int(status.get('last_removed') or 0)}",
+        ),
+        _row("跳过原因", _format_skip_counts(status.get("last_skip_counts"))),
     ]
     if status.get("last_error"):
         rows.append(_row("错误", str(status.get("last_error")), status.get("last_error")))

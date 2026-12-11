@@ -1953,6 +1953,15 @@ class _FakeIngestClient:
             raise type(self).error
         return list(type(self).changes), "next-token"
 
+    def get_file(self, file_id: str, **kwargs: Any) -> Dict[str, Any]:
+        """父链解析用：返回不在树中的根级文件。"""
+        return {
+            "id": file_id,
+            "name": file_id,
+            "mimeType": FOLDER,
+            "parents": [],
+        }
+
     def close(self) -> None:
         pass
 
@@ -2186,6 +2195,57 @@ def test_changes_ingest_records_event(
     status = instance.get_data(plugin_module.INGEST_STATUS_KEY)
     assert status["recent_nodes"][0]["path"] == "/Movies/b.mkv"
     assert status["recent_nodes"][0]["action"] == "added"
+
+
+def test_changes_ingest_records_skip_stats(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """范围外变更计入跳过原因，并写入游标与日志。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    instance.save_data(plugin_module.CHANGES_CURSOR_KEY, {"page_token": "t0"})
+    _FakeIngestClient.error = None
+    _FakeIngestClient.changes = [
+        _change("outside", name="x.mkv", parents=["other"]),
+    ]
+    monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeIngestClient)
+    plugin_module.logger.messages.clear()
+    try:
+        assert instance._run_changes_ingest({}) is True
+    finally:
+        _FakeIngestClient.changes = []
+    cursor = instance.get_data(plugin_module.CHANGES_CURSOR_KEY)
+    assert cursor["last_change_count"] == 1
+    assert cursor["last_added"] == 0
+    assert cursor["last_skip_counts"]["outside_root"] == 1
+    text = "\n".join(plugin_module.logger.messages)
+    assert "changes.list 返回 1 条变更" in text
+    assert "变更 #1" in text
+    assert "fileId=outside" in text
+    assert "跳过原因：不在树根范围=1" in text
+
+
+def test_changes_ingest_logs_change_details(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """拉取到变更时 INFO 日志输出变更摘要。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    instance.save_data(plugin_module.CHANGES_CURSOR_KEY, {"page_token": "t0"})
+    _FakeIngestClient.error = None
+    _FakeIngestClient.changes = [
+        _change("f2", name="b.mkv", parents=["d1"], size="20"),
+    ]
+    monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeIngestClient)
+    plugin_module.logger.messages.clear()
+    try:
+        assert instance._run_changes_ingest({}) is True
+    finally:
+        _FakeIngestClient.changes = []
+    text = "\n".join(plugin_module.logger.messages)
+    assert "changes.list 返回 1 条变更" in text
+    assert "name=b.mkv" in text
+    assert "parents=[d1]" in text
 
 
 def test_clear_records_event(plugin_module: Any) -> None:

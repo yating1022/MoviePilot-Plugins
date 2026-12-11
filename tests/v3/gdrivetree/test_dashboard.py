@@ -99,6 +99,10 @@ def _snapshot(**overrides: Any) -> Dict[str, Any]:
                 "page_token": "token",
                 "last_sync_at": "2026-12-11 10:00:05",
                 "last_change_count": 2,
+                "last_added": 1,
+                "last_updated": 0,
+                "last_removed": 0,
+                "last_skip_counts": {"outside_root": 2, "unchanged": 1},
                 "last_error": "",
             },
         },
@@ -255,6 +259,17 @@ def test_empty_ingest_shows_empty_state(dashboard: Any) -> None:
     joined = " ".join(texts)
     assert "暂无入树事件" in joined
     assert "目录树暂无节点" in joined
+
+
+def test_changes_card_shows_skip_reasons(dashboard: Any) -> None:
+    """增量同步卡片显示本次应用与跳过原因。"""
+    texts: List[str] = []
+    _texts(_render(dashboard, _snapshot()), texts)
+    joined = " ".join(texts)
+    assert "本次应用" in joined
+    assert "新增 1 · 更新 0 · 删除 0" in joined
+    assert "不在树根范围 2" in joined
+    assert "字段未变化 1" in joined
 
 
 def test_full_strm_signal_has_no_sample(dashboard: Any) -> None:
