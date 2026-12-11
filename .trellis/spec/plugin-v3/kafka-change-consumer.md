@@ -88,7 +88,9 @@ supportsAllDrives=true, includeItemsFromAllDrives=true, spaces=drive
 
 - `removed=true`：按 `fileId` 删除；目录删除清理整棵子树。
 - 文件存在：按 `fileId` upsert；父目录缺失时沿 `parents` 向上补建，最多 20 层。
-- 根节点自身变化、快捷方式变化、父链不可达 → 回退全量刷新。
+- 根节点自身变化、快捷方式变化、快捷方式目标目录自身变化、父链不可达 → 回退全量刷新。
+- 快捷方式目标目录下的普通文件变更：按 `shortcut_target_id` 把目标目录 ID 映射回快捷方式节点，
+  使用快捷方式路径增量应用，不触发全量刷新。
 - 目录移动/重命名：增量重写后代 `path` 与 `depth`。
 - `trashed=true` 且未开启「包含回收站」→ 按删除处理。
 - 成功后 `_recount_meta()` 并发送 `tree.changed`（`kind="changes"`）。

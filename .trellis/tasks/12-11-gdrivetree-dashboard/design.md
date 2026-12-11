@@ -176,6 +176,14 @@ self._publish_tree_change(change)  # 内部写 strm_status
   `last_removed` / `last_skip_counts` 写入 `changes_cursor`，供仪表盘展示。
 - INFO 日志输出“变更/新增/更新/删除 + 跳过原因”。
 
+### 4.2.1 快捷方式目标目录
+
+- 建树时快捷方式会被展开，其子节点的 `parent_file_id` 指向快捷方式节点，目标目录本身不入树。
+- `_tree_parent_context()` 在 `file_id` 未命中时，按 `shortcut_target_id` 查快捷方式节点，
+  返回快捷方式路径/文件 ID/深度。
+- 目标目录下的普通文件变更使用该上下文增量入树，不再误判“不在树根范围”。
+- 快捷方式自身、目标目录自身变化（改名/移动/删除/回收站）仍回退全量刷新，避免重复节点与路径不一致。
+
 ```python
 detail = f"Kafka 通知 topic={self._kafka_settings.topic}"
 channel = str(notification.get("channel_id") or "")

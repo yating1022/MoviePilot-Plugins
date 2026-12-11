@@ -1749,6 +1749,79 @@ def test_apply_changes_adds_file(plugin_module: Any) -> None:
     assert row.size == 20
 
 
+def test_apply_changes_resolves_shortcut_target_parent(
+    plugin_module: Any,
+) -> None:
+    """快捷方式目标目录下的新增文件按快捷方式路径入树。"""
+    instance = _new_plugin(plugin_module)
+    _save_files(
+        plugin_module,
+        instance,
+        [
+            {"id": "root", "name": "Root", "mimeType": FOLDER, "parents": []},
+            {
+                "id": "shortcut",
+                "name": "测试",
+                "mimeType": SHORTCUT,
+                "parents": ["root"],
+                "shortcutDetails": {
+                    "targetId": "target",
+                    "targetMimeType": FOLDER,
+                },
+            },
+            {
+                "id": "target",
+                "name": "测试",
+                "mimeType": FOLDER,
+                "parents": ["team-root"],
+            },
+        ],
+    )
+    added, updated, removed = _apply_changes(instance, [
+        _change("newfile", name="a.mkv", parents=["target"], size="20"),
+    ])
+    assert [node.file_id for node in added] == ["newfile"]
+    assert added[0].path == "/测试/a.mkv"
+    assert added[0].parent_file_id == "shortcut"
+    assert updated == [] and removed == []
+
+
+def test_apply_changes_falls_back_when_shortcut_target_changes(
+    plugin_module: Any,
+) -> None:
+    """快捷方式目标目录自身变化必须回退全量刷新。"""
+    instance = _new_plugin(plugin_module)
+    _save_files(
+        plugin_module,
+        instance,
+        [
+            {"id": "root", "name": "Root", "mimeType": FOLDER, "parents": []},
+            {
+                "id": "shortcut",
+                "name": "测试",
+                "mimeType": SHORTCUT,
+                "parents": ["root"],
+                "shortcutDetails": {
+                    "targetId": "target",
+                    "targetMimeType": FOLDER,
+                },
+            },
+            {
+                "id": "target",
+                "name": "测试",
+                "mimeType": FOLDER,
+                "parents": ["team-root"],
+            },
+        ],
+    )
+    with pytest.raises(plugin_module._ChangesFallbackRequired):
+        _apply_changes(instance, [
+            _change("target", name="测试", mime_type=FOLDER, parents=["team-root"]),
+        ])
+    with pytest.raises(plugin_module._ChangesFallbackRequired):
+        _apply_changes(instance, [_change("target", removed=True)])
+
+
 def test_apply_changes_moves_file(plugin_module: Any) -> None:
     """文件移动到根目录后路径更新。"""
     instance = _new_plugin(plugin_module)

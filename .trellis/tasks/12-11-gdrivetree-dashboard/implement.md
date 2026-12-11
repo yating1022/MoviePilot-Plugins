@@ -63,6 +63,7 @@ pytest tests/v3/gdrivetree/test_telemetry.py -q
 - [ ] `_apply_changes(..., stats=...)` 统计 `non_file/no_file/no_id/outside_root/not_in_tree/unchanged/invalid_node/invalid_payload`。
 - [ ] `changes_cursor` 增加 `last_added` / `last_updated` / `last_removed` / `last_skip_counts`；`merge_cursor` 支持 `applied` 与 `skip_counts`。
 - [ ] 仪表盘「增量同步」卡片增加「本次应用」与「跳过原因」。
+- [ ] `_tree_parent_context()` 支持按 `shortcut_target_id` 解析快捷方式目标目录；目标目录下的普通变更增量入树，目标目录自身变化回退全量。
 - [ ] `_upsert_nodes(nodes, *, detail="")` 记录 `trigger="archive"`；更新 `scan_archive()` 与 `_handle_event_target()` 的调用。
 - [ ] `api_clear()` 记录 `trigger="clear"` 事件。
 - [ ] 新增 `_latest_tree_nodes(limit=20)`：`recent_nodes` 为空时按 `created_at desc` 回退查询，`trigger=history`、`action=existing`。

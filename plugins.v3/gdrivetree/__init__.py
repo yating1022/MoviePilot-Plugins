@@ -1713,6 +1713,12 @@ class GDriveTree(_PluginBase):
                 file_id = str(change.get("fileId") or "").strip()
                 if bool(change.get("removed")):
                     if file_id:
+                        if self._find_shortcut_row_by_target(
+                            session, file_id,
+                        ) is not None:
+                            raise _ChangesFallbackRequired(
+                                "快捷方式目标被删除，需要全量刷新"
+                            )
                         self._remove_change_node(
                             session, file_id, removed, stats=stats,
                         )
@@ -1728,12 +1734,22 @@ class GDriveTree(_PluginBase):
                     self._bump_stat(stats, "no_id")
                     continue
                 if is_change_removal(change, include_trashed=self._include_trashed):
+                    if self._find_shortcut_row_by_target(
+                        session, node_id,
+                    ) is not None:
+                        raise _ChangesFallbackRequired(
+                            "快捷方式目标进入回收站，需要全量刷新"
+                        )
                     self._remove_change_node(
                         session, node_id, removed, stats=stats,
                     )
                     continue
                 if node_id == root_id:
                     raise _ChangesFallbackRequired("根节点自身发生变化")
+                if self._find_shortcut_row_by_target(session, node_id) is not None:
+                    raise _ChangesFallbackRequired(
+                        "快捷方式目标发生变化，需要全量刷新"
+                    )
                 if str(raw.get("mimeType") or "") == SHORTCUT_MIME:
                     raise _ChangesFallbackRequired("快捷方式变更需要全量刷新")
                 resolved = self._resolve_change_parent(
@@ -1797,9 +1813,9 @@ class GDriveTree(_PluginBase):
         for parent_id in parents:
             if parent_id == root_id:
                 return root_path, root_id, 0
-            row = self._find_change_row(session, parent_id)
-            if row is not None:
-                return row.path, row.file_id, int(row.depth or 0)
+            context = self._tree_parent_context(session, parent_id)
+            if context is not None:
+                return context
         current = parents[0]
         chain: List[Dict[str, Any]] = []
         seen: set[str] = set()
@@ -1812,6 +1828,11 @@ class GDriveTree(_PluginBase):
                 base_id = root_id
                 base_path = root_path
                 base_depth = 0
+                reached = True
+                break
+            context = self._tree_parent_context(session, current)
+            if context is not None:
+                base_path, base_id, base_depth = context
                 reached = True
                 break
             seen.add(current)
@@ -1833,11 +1854,9 @@ class GDriveTree(_PluginBase):
                     base_depth = 0
                     reached = True
                     break
-                row = self._find_change_row(session, parent_id)
-                if row is not None:
-                    base_id = row.file_id
-                    base_path = row.path
-                    base_depth = int(row.depth or 0)
+                context = self._tree_parent_context(session, parent_id)
+                if context is not None:
+                    base_path, base_id, base_depth = context
                     reached = True
                     break
             if reached:
@@ -1862,6 +1881,42 @@ class GDriveTree(_PluginBase):
             parent_path = node.path
             depth = node.depth
         return parent_path, parent_id, depth
+
+    def _tree_parent_context(
+        self,
+        session: Any,
+        parent_id: str,
+    ) -> Optional[Tuple[str, str, int]]:
+        """
+        把父 ID 解析为树中的父上下文。
+
+        优先匹配 ``tree_node.file_id``；如果没有，再检查它是否是某个
+        快捷方式的目标目录。快捷方式展开后，子节点的 ``parent_file_id``
+        指向快捷方式节点，因此团队盘目标目录下的变更要按快捷方式路径处理。
+        """
+        row = self._find_change_row(session, parent_id)
+        if row is not None:
+            return row.path, row.file_id, int(row.depth or 0)
+        shortcut = self._find_shortcut_row_by_target(session, parent_id)
+        if shortcut is not None:
+            return shortcut.path, shortcut.file_id, int(shortcut.depth or 0)
+        return None
+
+    @staticmethod
+    def _find_shortcut_row_by_target(
+        session: Any,
+        target_id: str,
+    ) -> Optional[TreeNode]:
+        """按快捷方式的目标目录 ID 查找快捷方式节点。"""
+        text = str(target_id or "").strip()
+        if not text:
+            return None
+        return session.scalar(
+            select(TreeNode)
+            .where(TreeNode.shortcut_target_id == text)
+            .order_by(TreeNode.depth.asc(), TreeNode.id.asc())
+            .limit(1)
+        )
 
     @staticmethod
     def _find_change_row(session: Any, file_id: str) -> Optional[TreeNode]:
