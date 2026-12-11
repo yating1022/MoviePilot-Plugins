@@ -327,3 +327,36 @@ GDriveStrm 新增 content_mode/path_prefix 配置，支持写入本地挂载路�
 ### Next Steps
 
 - None - task complete
+
+
+## Session 9: GDriveStrm 元数据下载与 1.3.0 发布
+
+**Date**: 2026-12-11
+**Task**: GDriveStrm 元数据下载与 1.3.0 发布
+**Branch**: `main`
+
+### Summary
+
+新增 metadata_record/metadata_meta、元数据映射、OAuth 下载客户端与差量同步；复用 GDriveStorage 授权，下载 nfo/图片/字幕并支持重试、原子写、接管、清理与失败隔离；版本号 1.2.1->1.3.0。
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `d2fdbbe` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
