@@ -360,3 +360,36 @@ GDriveStrm 新增 content_mode/path_prefix 配置，支持写入本地挂载路�
 ### Next Steps
 
 - None - task complete
+
+
+## Session 10: GDriveStrm 元数据下载进度补丁 1.3.1
+
+**Date**: 2026-12-11
+**Task**: GDriveStrm 元数据下载进度补丁 1.3.1
+**Branch**: `main`
+
+### Summary
+
+1.3.1 补充元数据下载进度：阶段开始立即写真实目标数，下载期间每 5 秒输出完成/目标、新增/更新/跳过/错误/流量/耗时，详情页实时刷新；目标为 0 时输出后缀分布与生效目录内文件数；新增进度回调与异常隔离测试。
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `53faab7` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
