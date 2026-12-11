@@ -9,14 +9,18 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
+
+from .path_scope import matches_path_prefix, parse_path_prefixes
 
 # 一次同步最多发送多少条分组通知；超出部分合并成一条汇总消息
 MAX_NOTIFY_GROUPS = 10
 # 单条消息里最多列出的集数
 MAX_EPISODES_PER_MESSAGE = 12
 
-_PREFIX_SPLIT = re.compile(r"[,;\n\r]+")
+# 保留原符号名，语义与 path_scope 完全一致；供外部引用与既有测试兼容。
+parse_source_prefixes = parse_path_prefixes
+matches_source_prefix = matches_path_prefix
 
 _SEASON_DIR = re.compile(r"^(?:Season\s*(\d+)|S(\d+)|第(\d+)季)$", re.IGNORECASE)
 _EPISODE_IN_NAME = re.compile(
@@ -73,67 +77,6 @@ class StrmNotification:
     title: str
     text: str
     image: str = ""
-
-
-def parse_source_prefixes(raw: Any) -> Tuple[str, ...]:
-    """
-    解析通知源路径前缀白名单。
-
-    支持逗号、分号、换行分隔；统一为正斜杠、压缩重复分隔符，
-    并去掉末尾斜杠，便于按路径段做前缀匹配。
-
-    :param raw: 用户配置的原始字符串或序列
-    :return: 规整后的前缀元组；空配置返回空元组（表示不做限制）
-    """
-    if raw is None:
-        return ()
-    if isinstance(raw, (list, tuple, set, frozenset)):
-        parts: Iterable[str] = (str(item) for item in raw)
-    else:
-        parts = _PREFIX_SPLIT.split(str(raw))
-    prefixes: List[str] = []
-    for part in parts:
-        text = str(part or "").strip().replace("\\", "/")
-        if not text:
-            continue
-        if not text.startswith("/"):
-            text = "/" + text
-        while "//" in text:
-            text = text.replace("//", "/")
-        text = text.rstrip("/")
-        if not text:
-            # 单独一个 "/" 视为「所有路径」，与空配置等价
-            continue
-        if text not in prefixes:
-            prefixes.append(text)
-    return tuple(prefixes)
-
-
-def matches_source_prefix(path: str, prefixes: Iterable[str]) -> bool:
-    """
-    判断源路径是否落在任一前缀下。
-
-    按完整路径段匹配：``/媒体库/动漫`` 命中 ``/媒体库/动漫/X`` 与
-    ``/媒体库/动漫``，但不会误命中 ``/媒体库/动漫2/X``。
-
-    :param path: 目录树中的源路径
-    :param prefixes: ``parse_source_prefixes`` 的结果
-    :return: 无前缀配置时恒为 True；否则命中任一前缀为 True
-    """
-    wanted = tuple(prefixes or ())
-    if not wanted:
-        return True
-    target = str(path or "").strip().replace("\\", "/")
-    if not target:
-        return False
-    if not target.startswith("/"):
-        target = "/" + target
-    while "//" in target:
-        target = target.replace("//", "/")
-    for prefix in wanted:
-        if target == prefix or target.startswith(prefix + "/"):
-            return True
-    return False
 
 
 def _split_source(path: str) -> Tuple[str, str]:

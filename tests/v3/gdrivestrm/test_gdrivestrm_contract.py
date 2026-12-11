@@ -160,6 +160,34 @@ def test_package_entry_matches_plugin() -> None:
     assert (ICONS_DIR / entry["icon"]).exists()
 
 
+def test_scope_prefixes_declared_in_config_and_form() -> None:
+    """生效目录必须出现在配置归一化、表单控件与表单默认值中。"""
+    class_node = _class_node(_tree(), "GDriveStrm")
+    normalize = _method_node(class_node, "_normalize_config")
+    assert any(
+        "scope_prefixes" in _dict_keys(node)
+        for node in _return_dicts(normalize)
+    )
+    form = _method_node(class_node, "get_form")
+    # 表单控件必须真的绑定到 scope_prefixes（model），而非只在默认值里出现。
+    models = {
+        value.value
+        for node in ast.walk(form)
+        if isinstance(node, ast.Dict)
+        for key, value in zip(node.keys, node.values)
+        if isinstance(key, ast.Constant)
+        and key.value == "model"
+        and isinstance(value, ast.Constant)
+        and isinstance(value.value, str)
+    }
+    assert "scope_prefixes" in models
+    # 表单默认值字典也必须包含该键。
+    assert any(
+        isinstance(node, ast.Dict) and "scope_prefixes" in _dict_keys(node)
+        for node in ast.walk(form)
+    )
+
+
 def test_no_forbidden_imports() -> None:
     """插件只使用宿主公开入口。"""
     for node in ast.walk(_tree()):

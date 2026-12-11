@@ -1,0 +1,29 @@
+{
+  "id": "gdrivestrm-metadata-scope",
+  "name": "gdrivestrm-metadata-scope",
+  "title": "GDriveStrm 元数据下载与生效目录过滤",
+  "description": "GDriveStrm 支持按生效目录过滤，并把 jpg/nfo/字幕等元数据按原目录结构下载到 STRM 输出目录；父任务统管需求、跨子任务契约与组合回归。",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "fruits",
+  "assignee": "fruits",
+  "createdAt": "2026-12-11",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-11-gdrivestrm-effective-dirs",
+    "12-11-gdrivestrm-metadata-download"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/plugin-v3/page-api-envelope.md", "reason": "详情页状态展示与操作按钮必须返回 success/message/data 三键并兼容页面刷新"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "配置表单、_normalize_config、同步链路、记录表、详情页之间存在跨层契约，需逐层核对"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "生效目录必须复用现有前缀匹配而不是复制实现；下载客户端可参照 GDriveStorage 但不得跨插件 import"}
+{"file": ".trellis/spec/plugin-v3/plugin-database-and-config-sharing.md", "reason": "检查新表声明、事务边界、失败保留旧数据与配置缺省兼容"}

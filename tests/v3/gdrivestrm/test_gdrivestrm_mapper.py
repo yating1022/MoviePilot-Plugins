@@ -280,3 +280,36 @@ def test_shorten_segment_respects_utf8_boundaries() -> None:
     assert len(shortened.encode("utf-8")) <= 50
     assert shortened  # 可正常解码（不抛 UnicodeDecodeError）
 
+
+def test_build_targets_filters_by_scope() -> None:
+    """生效目录只保留命中源路径的文件，相近兄弟目录不进入目标。"""
+    targets = mapper.build_targets(
+        [
+            _file(file_id="movie", name="a.mkv", path="/媒体库/电影/a.mkv"),
+            _file(file_id="movie2", name="b.mkv", path="/媒体库/电影2/b.mkv"),
+            _file(file_id="other", name="c.mkv", path="/其他/c.mkv"),
+        ],
+        "/",
+        EXTENSIONS,
+        URL,
+        scopes=("/媒体库/电影",),
+    )
+    assert list(targets) == ["媒体库/电影/a.strm"]
+    assert targets["媒体库/电影/a.strm"].source_file_id == "movie"
+
+
+def test_build_targets_empty_scope_keeps_all() -> None:
+    """生效目录为空时行为与改造前一致。"""
+    targets = mapper.build_targets(
+        [
+            _file(file_id="one", name="a.mkv", path="/A/a.mkv"),
+            _file(file_id="two", name="b.mkv", path="/B/b.mkv"),
+        ],
+        "/",
+        EXTENSIONS,
+        URL,
+        scopes=(),
+    )
+    assert set(targets) == {"A/a.strm", "B/b.strm"}
+
+

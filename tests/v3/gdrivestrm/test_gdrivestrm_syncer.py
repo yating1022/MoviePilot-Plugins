@@ -316,6 +316,119 @@ def test_apply_changes_path_mode_rewrites_old_url_content(tmp_path: Path) -> Non
     assert written == "/home/googleDevice/A/a.mkv"
 
 
+def test_apply_changes_scope_filters_added_and_updated(
+    tmp_path: Path,
+) -> None:
+    """生效目录只过滤新增/更新；删除事件仍照常清理范围外记录。"""
+    root = tmp_path / "out"
+    syncer = syncer_module.StrmSyncer(root, cleanup=True)
+    inside = _record("In/a.strm", file_id="in", source_path="/媒体库/电影/a.mkv")
+    outside = _record(
+        "Out/b.strm", file_id="out", source_path="/媒体库/电影2/b.mkv"
+    )
+    for record in (inside, outside):
+        path = root / record.rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(record.url, encoding="utf-8")
+    records = {inside.rel_path: inside, outside.rel_path: outside}
+    outcome = syncer.apply_changes(
+        added=[
+            {
+                "file_id": "in-new",
+                "name": "new.mkv",
+                "path": "/媒体库/电影/new.mkv",
+                "is_dir": False,
+            },
+            {
+                "file_id": "out-new",
+                "name": "new.mkv",
+                "path": "/媒体库/电影2/new.mkv",
+                "is_dir": False,
+            },
+        ],
+        updated=[
+            {
+                "file_id": "out",
+                "name": "b.mkv",
+                "path": "/媒体库/电影2/b.mkv",
+                "is_dir": False,
+            }
+        ],
+        removed=[{"file_id": "out", "path": "/媒体库/电影2/b.mkv"}],
+        root_path="/",
+        extensions=EXTENSIONS,
+        url_template=URL,
+        records=records,
+        scopes=("/媒体库/电影",),
+    )
+    assert [item.rel_path for item in outcome.added] == ["媒体库/电影/new.strm"]
+    assert outcome.updated == []
+    # 删除不看生效目录：范围外的旧记录仍被清理
+    assert outcome.removed == ["Out/b.strm"]
+    assert (root / "媒体库" / "电影" / "new.strm").exists()
+    assert not (root / "媒体库" / "电影2" / "new.strm").exists()
+    assert not (root / "Out" / "b.strm").exists()
+    assert "Out/b.strm" not in records
+
+
+def _tree_file(file_id: str, path: str) -> Any:
+    """构造目录树文件节点。"""
+    return mapper.TreeFile(
+        file_id=file_id,
+        name=path.rsplit("/", 1)[-1],
+        path=path,
+        size=1,
+        modified_time=1.0,
+    )
+
+
+def test_full_sync_scope_removal_cleans_old_files(tmp_path: Path) -> None:
+    """前缀移除后下一次整树对账清理旧目标与空目录。"""
+    root = tmp_path / "out"
+    files = [
+        _tree_file("movie", "/媒体库/电影/a.mkv"),
+        _tree_file("movie2", "/媒体库/电影2/b.mkv"),
+    ]
+    all_targets = mapper.build_targets(files, "/", EXTENSIONS, URL)
+    first = syncer_module.StrmSyncer(root, cleanup=True).full_sync(all_targets, {})
+    records = _apply(first, {})
+    assert (root / "媒体库/电影2/b.strm").exists()
+
+    scoped = mapper.build_targets(
+        files, "/", EXTENSIONS, URL, scopes=("/媒体库/电影",)
+    )
+    outcome = syncer_module.StrmSyncer(root, cleanup=True).full_sync(
+        scoped, records
+    )
+    assert outcome.removed == ["媒体库/电影2/b.strm"]
+    assert not (root / "媒体库/电影2").exists()
+
+
+def test_full_sync_scope_removal_keeps_old_files_when_cleanup_off(
+    tmp_path: Path,
+) -> None:
+    """清理关闭时，移出生效范围的旧文件计入跳过并保留。"""
+    root = tmp_path / "out"
+    files = [
+        _tree_file("movie", "/媒体库/电影/a.mkv"),
+        _tree_file("movie2", "/媒体库/电影2/b.mkv"),
+    ]
+    first = syncer_module.StrmSyncer(root, cleanup=True).full_sync(
+        mapper.build_targets(files, "/", EXTENSIONS, URL), {}
+    )
+    records = _apply(first, {})
+    scoped = mapper.build_targets(
+        files, "/", EXTENSIONS, URL, scopes=("/媒体库/电影",)
+    )
+    outcome = syncer_module.StrmSyncer(root, cleanup=False).full_sync(
+        scoped, records
+    )
+    assert outcome.removed == []
+    # 生效范围内的目标一致跳过，范围外旧记录计入跳过并保留
+    assert outcome.skipped == 2
+    assert (root / "媒体库/电影2/b.strm").exists()
+
+
 def test_stop_event_cancels_before_write(tmp_path: Path) -> None:
     """停止信号置位后不再写入。"""
     event = threading.Event()

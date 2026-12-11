@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/plugin-v3/strm-notification.md", "reason": "生效目录必须复用通知源路径前缀的解析与完整路径段匹配语义，不允许另造一套"}
+{"file": ".trellis/spec/plugin-v3/strm-content-modes.md", "reason": "过滤发生在相对路径映射之前，不能改变落盘路径、内容模式与截断规则"}
+{"file": ".trellis/spec/plugin-v3/cross-plugin-events.md", "reason": "事件增量只过滤 added/updated，removed 仍需清理记录"}
+{"file": ".trellis/spec/plugin-v3/plugin-database-and-config-sharing.md", "reason": "新增配置键需缺省兼容，清理依赖记录表而非扫描磁盘"}
+{"file": ".trellis/tasks/12-11-gdrivestrm-metadata-scope/research/gdrivestrm-current-contracts.md", "reason": "同步链路、strm_mapper/strm_syncer/strm_notify 的现状与改造落点"}
+{"file": ".trellis/tasks/12-11-gdrivestrm-metadata-scope/design.md", "reason": "父任务定义的跨子任务契约：共享 path_scope.scopes 参数与配置键"}
+{"file": ".trellis/spec/plugin-v3/strm-scope-filtering.md", "reason": "生效目录的可执行契约：共享 path_scope、整树/事件过滤、removed 仍清理与测试断言点"}

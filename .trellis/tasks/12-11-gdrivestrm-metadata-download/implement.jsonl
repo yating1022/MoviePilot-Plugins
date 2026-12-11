@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/plugin-v3/plugin-database-and-config-sharing.md", "reason": "新增 metadata_record/metadata_meta、只读复用 GDriveStorage 授权、后台线程与失败保留旧数据均按该规范"}
+{"file": ".trellis/spec/plugin-v3/strm-content-modes.md", "reason": "元数据落盘路径与 .strm 共用相对路径裁剪和超长名截断语义，且两种内容模式都必须下载"}
+{"file": ".trellis/spec/plugin-v3/cross-plugin-events.md", "reason": "事件载荷中的元数据节点需与 STRM 事件同批处理，removed 必须清理"}
+{"file": ".trellis/spec/plugin-v3/page-api-envelope.md", "reason": "详情页状态与按钮接口必须保持三键 envelope 与页面刷新契约"}
+{"file": ".trellis/spec/plugin-v3/strm-notification.md", "reason": "新增文件统计不得打乱现有通知聚合；元数据新增不触发 STRM 通知"}
+{"file": ".trellis/tasks/12-11-gdrivestrm-metadata-scope/research/gdrivestrm-current-contracts.md", "reason": "同步链路、tree_source 字段、GDriveStorage 下载实现与测试加载器的代码证据"}
+{"file": ".trellis/tasks/12-11-gdrivestrm-metadata-scope/design.md", "reason": "父任务定义的跨子任务契约：scopes 过滤、新表、失败隔离与配置键"}

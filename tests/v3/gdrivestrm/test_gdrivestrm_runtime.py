@@ -549,6 +549,134 @@ def test_merge_jobs_prefers_full_and_diff() -> None:
     assert merged["payload"]["added"] == [{"file_id": "1"}]
 
 
+def test_scope_prefixes_filter_full_sync(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """生效目录只对命中的源路径生成 STRM，相近兄弟目录被忽略。"""
+    instance = _new_plugin(
+        plugin_module, tmp_path / "out", scope_prefixes="/媒体库/电影"
+    )
+    assert instance._scope_prefixes == ("/媒体库/电影",)
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _video("f1", "/媒体库/电影/a.mkv"),
+        _video("f2", "/媒体库/电影2/b.mkv"),
+        _video("f3", "/其他/c.mkv"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    out = tmp_path / "out"
+    assert (out / "媒体库" / "电影" / "a.strm").exists()
+    assert not (out / "媒体库" / "电影2" / "b.strm").exists()
+    assert not (out / "其他" / "c.strm").exists()
+    assert instance._load_meta()["target_count"] == 1
+
+
+def test_scope_prefixes_default_allows_all(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """未配置生效目录时行为与改造前一致。"""
+    instance = _new_plugin(plugin_module, tmp_path / "out")
+    assert instance._scope_prefixes == ()
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _video("f1", "/媒体库/电影/a.mkv"),
+        _video("f2", "/其他/c.mkv"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    out = tmp_path / "out"
+    assert (out / "媒体库" / "电影" / "a.strm").exists()
+    assert (out / "其他" / "c.strm").exists()
+
+
+def test_scope_removal_cleans_old_files_on_next_sync(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """把目录移出生效范围后，下一次整树对账清理其旧 STRM。"""
+    instance = _new_plugin(plugin_module, tmp_path / "out")
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _video("f1", "/媒体库/电影/a.mkv"),
+        _video("f2", "/媒体库/电影2/b.mkv"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    out = tmp_path / "out"
+    assert (out / "媒体库" / "电影2" / "b.strm").exists()
+
+    instance._scope_prefixes = ("/媒体库/电影",)
+    _run(instance, {"kind": "diff"}, plugin_module)
+    assert (out / "媒体库" / "电影" / "a.strm").exists()
+    assert not (out / "媒体库" / "电影2" / "b.strm").exists()
+    assert instance._load_meta()["removed_count"] == 1
+
+
+def test_event_removed_ignores_scope(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """事件删除不受生效目录限制，范围外记录仍会清理。"""
+    instance = _new_plugin(plugin_module, tmp_path / "out")
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _video("f1", "/媒体库/电影/a.mkv"),
+        _video("f2", "/媒体库/电影2/b.mkv"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    out = tmp_path / "out"
+    outside = out / "媒体库" / "电影2" / "b.strm"
+    assert outside.exists()
+
+    instance._scope_prefixes = ("/媒体库/电影",)
+    _run(
+        instance,
+        {
+            "kind": "event",
+            "payload": {
+                "removed": [{"file_id": "f2", "path": "/媒体库/电影2/b.mkv"}]
+            },
+        },
+        plugin_module,
+    )
+    assert not outside.exists()
+    assert (out / "媒体库" / "电影" / "a.strm").exists()
+
+
+def test_event_added_respects_scope(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """事件新增按生效目录过滤，范围外节点不写 STRM。"""
+    instance = _new_plugin(
+        plugin_module, tmp_path / "out", scope_prefixes="/媒体库/电影"
+    )
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+    ])
+    _run(
+        instance,
+        {
+            "kind": "event",
+            "payload": {
+                "added": [
+                    {
+                        "file_id": "in",
+                        "name": "a.mkv",
+                        "path": "/媒体库/电影/a.mkv",
+                        "is_dir": False,
+                    },
+                    {
+                        "file_id": "out",
+                        "name": "b.mkv",
+                        "path": "/媒体库/电影2/b.mkv",
+                        "is_dir": False,
+                    },
+                ]
+            },
+        },
+        plugin_module,
+    )
+    out = tmp_path / "out"
+    assert (out / "媒体库" / "电影" / "a.strm").exists()
+    assert not (out / "媒体库" / "电影2" / "b.strm").exists()
+
+
 def test_notify_sends_media_card_per_season(
     tmp_path: Path, plugin_module: Any, monkeypatch: Any
 ) -> None:

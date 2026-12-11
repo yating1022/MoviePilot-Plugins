@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, Iterable, Optional
 
+from .path_scope import matches_path_prefix
+
 DEFAULT_URL_TEMPLATE = (
     "https://www.googleapis.com/drive/v3/files/"
     "{fileId}?alt=media&supportsAllDrives=true"
@@ -363,6 +365,7 @@ def build_targets(
     *,
     content_mode: str = DEFAULT_CONTENT_MODE,
     path_prefix: str = DEFAULT_PATH_PREFIX,
+    scopes: Iterable[str] = (),
 ) -> Dict[str, StrmTarget]:
     """
     构建 rel_path → 目标 的映射。
@@ -373,10 +376,13 @@ def build_targets(
     :param url_template: URL 模式下的内容模板
     :param content_mode: ``url`` 写直链；``path`` 写本地路径
     :param path_prefix: 路径模式下的本地挂载前缀
+    :param scopes: 生效目录前缀；节点完整源路径未命中时跳过
     :return: 以相对 STRM 路径为键的目标字典
     """
     targets: Dict[str, StrmTarget] = {}
     for tree_file in files:
+        if not matches_path_prefix(tree_file.path, scopes):
+            continue
         target = build_target(
             tree_file,
             root_path,

@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/plugin-v3/index.md", "reason": "插件层规范入口，确认本期改动与 V3 宿主接口边界一致"}
+{"file": ".trellis/spec/plugin-v3/plugin-database-and-config-sharing.md", "reason": "新增元数据记录表、单行状态表与只读复用 GDriveStorage 配置均需遵守该约定"}
+{"file": ".trellis/spec/plugin-v3/strm-content-modes.md", "reason": "生效目录过滤与元数据下载不得改变 .strm 内容模式、路径前缀和截断语义"}
+{"file": ".trellis/spec/plugin-v3/strm-notification.md", "reason": "通知源路径前缀的解析与完整路径段匹配是生效目录列表的语义基准"}
+{"file": ".trellis/spec/plugin-v3/cross-plugin-events.md", "reason": "tree.changed 事件载荷是事件增量入口，过滤时 added/updated/removed 处理不同"}
+{"file": ".trellis/tasks/12-11-gdrivestrm-metadata-scope/research/gdrivestrm-current-contracts.md", "reason": "当前同步链路、纯逻辑分层、授权复用与测试基线的代码证据与改造落点"}

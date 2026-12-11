@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional
 
+from .path_scope import matches_path_prefix
 from .strm_mapper import (
     DEFAULT_CONTENT_MODE,
     DEFAULT_PATH_PREFIX,
@@ -116,6 +117,7 @@ class StrmSyncer:
         records: Dict[str, StrmRecordData],
         content_mode: str = DEFAULT_CONTENT_MODE,
         path_prefix: str = DEFAULT_PATH_PREFIX,
+        scopes: Iterable[str] = (),
     ) -> SyncOutcome:
         """
         只处理事件携带的变更节点，不扫描整棵树。
@@ -129,6 +131,7 @@ class StrmSyncer:
         :param records: 已有记录，方法内会同步更新
         :param content_mode: ``url`` 写直链；``path`` 写本地路径
         :param path_prefix: 路径模式下的本地挂载前缀
+        :param scopes: 生效目录前缀；只过滤新增/更新，删除仍照常清理
         :return: 同步结果
         """
         outcome = SyncOutcome()
@@ -141,6 +144,9 @@ class StrmSyncer:
                 continue
             name = str(node.get("name") or "")
             path = str(node.get("path") or "")
+            if not matches_path_prefix(path, scopes):
+                # 范围外的节点不生成目标，也不影响已有记录
+                continue
             if not is_video_name(name or path, extensions):
                 # 新增的非视频节点没有历史记录，无需清理
                 continue
@@ -164,6 +170,9 @@ class StrmSyncer:
                 continue
             name = str(node.get("name") or "")
             path = str(node.get("path") or "")
+            if not matches_path_prefix(path, scopes):
+                # 范围外的更新不处理；旧文件由整树对账收敛
+                continue
             if not is_video_name(name or path, extensions):
                 self._remove_matches(
                     node, records, by_file, by_path, outcome

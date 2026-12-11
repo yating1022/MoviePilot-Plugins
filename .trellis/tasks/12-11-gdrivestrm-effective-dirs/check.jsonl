@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "检查是否真的复用了 strm_notify 前缀逻辑，而不是复制粘贴出第二份实现"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "配置表单 → 归一化 → 运行时元组 → 整树/事件两条链路 → 清理收敛，逐层核对"}
+{"file": ".trellis/spec/plugin-v3/strm-notification.md", "reason": "别名改造后通知前缀行为必须与改造前完全一致"}
+{"file": ".trellis/spec/plugin-v3/page-api-envelope.md", "reason": "若详情页新增状态展示，保持宿主页面渲染契约"}
+{"file": ".trellis/spec/plugin-v3/strm-scope-filtering.md", "reason": "按契约核对空配置、近邻目录、事件 added/updated/removed 与清理收敛"}

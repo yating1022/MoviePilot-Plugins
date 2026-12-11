@@ -45,10 +45,12 @@ from .strm_notify import (
     collect_notifications,
     parse_source_prefixes,
 )
+from .path_scope import parse_path_prefixes
 from .tree_source import TreeSourceError, probe, read_root_path, read_snapshot
 
 DEFAULT_TREE_PLUGIN = "GDriveTree"
 DEFAULT_OUTPUT_DIR = "/config/strm"
+DEFAULT_SCOPE_PREFIXES = ""
 DEFAULT_NOTIFY_SOURCE_PREFIXES = ""
 DEFAULT_SYNC_INTERVAL_MINUTES = 10
 DEFAULT_PAGE_SIZE = 20
@@ -179,6 +181,7 @@ class GDriveStrm(_PluginBase):
         self._content_mode = DEFAULT_CONTENT_MODE
         self._path_prefix = DEFAULT_PATH_PREFIX
         self._url_template = DEFAULT_URL_TEMPLATE
+        self._scope_prefixes: Tuple[str, ...] = ()
         self._event_watch = True
         self._cleanup = True
         self._notify = False
@@ -207,6 +210,7 @@ class GDriveStrm(_PluginBase):
         self._content_mode = cfg["content_mode"]
         self._path_prefix = cfg["path_prefix"]
         self._url_template = cfg["url_template"]
+        self._scope_prefixes = parse_path_prefixes(cfg["scope_prefixes"])
         self._event_watch = bool(cfg["event_watch"])
         self._cleanup = bool(cfg["cleanup"])
         self._notify = bool(cfg["notify"])
@@ -237,6 +241,7 @@ class GDriveStrm(_PluginBase):
                     else ""
                 )
                 + f"，定时同步={self._auto_sync}，清理={self._cleanup}"
+                + f"，生效目录={len(self._scope_prefixes)}"
             )
         else:
             self._worker = None
@@ -284,6 +289,9 @@ class GDriveStrm(_PluginBase):
             ),
             "path_prefix": str(
                 cfg.get("path_prefix") or DEFAULT_PATH_PREFIX
+            ).strip(),
+            "scope_prefixes": str(
+                cfg.get("scope_prefixes") or DEFAULT_SCOPE_PREFIXES
             ).strip(),
             "url_template": str(
                 cfg.get("url_template") or DEFAULT_URL_TEMPLATE
@@ -384,6 +392,31 @@ class GDriveStrm(_PluginBase):
                                             "命中任一前缀（按完整路径段）才发送。"
                                             "逗号/分号/换行分隔，例如 "
                                             "/媒体库/电影,/媒体库/电视剧"
+                                        ),
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "scope_prefixes",
+                                        "label": "生效目录",
+                                        "placeholder": "/我的网盘/影视/电影, /我的网盘/影视/电视剧",
+                                        "hint": (
+                                            "留空表示整棵目录树都生成 STRM；填写后只有"
+                                            "目录树源路径命中任一前缀（按完整路径段，"
+                                            "与通知源路径前缀同语义）才处理。"
+                                            "逗号/分号/换行分隔。修改后建议执行一次"
+                                            "「立即同步」清理已移出生效范围的旧文件。"
                                         ),
                                         "persistent-hint": True,
                                     },
@@ -550,6 +583,7 @@ class GDriveStrm(_PluginBase):
             "extensions": DEFAULT_VIDEO_EXTENSIONS,
             "content_mode": DEFAULT_CONTENT_MODE,
             "path_prefix": DEFAULT_PATH_PREFIX,
+            "scope_prefixes": DEFAULT_SCOPE_PREFIXES,
             "url_template": DEFAULT_URL_TEMPLATE,
             "event_watch": True,
             "cleanup": True,
@@ -819,6 +853,7 @@ class GDriveStrm(_PluginBase):
                     if self._content_mode == CONTENT_MODE_PATH
                     else ""
                 )
+                + f"，生效目录={len(self._scope_prefixes)}"
             )
             database = self.get_database(self._tree_plugin_id)
             records = self._load_records()
@@ -834,6 +869,7 @@ class GDriveStrm(_PluginBase):
                     self._url_template,
                     content_mode=self._content_mode,
                     path_prefix=self._path_prefix,
+                    scopes=self._scope_prefixes,
                 )
                 target_count = len(targets)
                 outcome = syncer.full_sync(
@@ -852,6 +888,7 @@ class GDriveStrm(_PluginBase):
                     records=records,
                     content_mode=self._content_mode,
                     path_prefix=self._path_prefix,
+                    scopes=self._scope_prefixes,
                 )
                 target_count = len(records)
             if outcome is None:
@@ -1265,6 +1302,8 @@ class GDriveStrm(_PluginBase):
                 "output_dir": meta.get("output_dir") or self._output_dir,
                 "content_mode": self._content_mode,
                 "path_prefix": self._path_prefix,
+                "scope_prefixes": list(self._scope_prefixes),
+                "scope_count": len(self._scope_prefixes),
                 "status": meta.get("status") or "idle",
                 "last_started_at": _format_datetime(meta.get("last_started_at")),
                 "last_finished_at": _format_datetime(meta.get("last_finished_at")),
@@ -1419,6 +1458,7 @@ class GDriveStrm(_PluginBase):
             "info",
             f"事件增量：{'开启' if self._event_watch else '关闭'}；"
             f"失效清理：{'开启' if self._cleanup else '关闭'}；"
+            f"生效目录：{len(self._scope_prefixes)} 个；"
             f"定时同步：{'开启' if self._auto_sync else '关闭'}"
             f"（{self._sync_interval_minutes} 分钟）。"
         ))
