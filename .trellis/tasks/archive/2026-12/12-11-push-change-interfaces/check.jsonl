@@ -1,0 +1,3 @@
+{"file": ".trellis/spec/plugin-v3/index.md", "reason": "核对实现与插件宿主契约无冲突"}
+{"file": ".trellis/spec/plugin-v3/page-api-envelope.md", "reason": "核对 webhook API 三字段响应与页面事件刷新"}
+{"file": ".trellis/tasks/12-11-push-change-interfaces/research/push-change-interfaces.md", "reason": "核对渠道有效期、续期顺序与回调头契约"}

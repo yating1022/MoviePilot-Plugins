@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/plugin-v3/index.md", "reason": "插件层规范入口，确认实现符合宿主接口边界"}
+{"file": ".trellis/spec/plugin-v3/plugin-database-and-config-sharing.md", "reason": "后台线程、配置复用与插件数据持久化约定"}
+{"file": ".trellis/spec/plugin-v3/page-api-envelope.md", "reason": "webhook 状态/重建 API 与页面按钮必须遵守详情页响应契约"}
+{"file": ".trellis/tasks/12-11-push-change-interfaces/research/push-change-interfaces.md", "reason": "changes.watch 契约、有效期、续期方式与中转站要求"}

@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/plugin-v3/index.md", "reason": "插件层规范入口，确认消费者生命周期不越界"}
+{"file": ".trellis/spec/plugin-v3/plugin-database-and-config-sharing.md", "reason": "后台线程启停、配置归一化与插件数据约定"}
+{"file": ".trellis/spec/plugin-v3/page-api-envelope.md", "reason": "消费者状态 API 必须返回三键 envelope"}
+{"file": ".trellis/spec/plugin-v3/webhook-subscription.md", "reason": "channel_id/channel_token 会随续期变化，过滤与幂等键的依据"}
+{"file": ".trellis/spec/plugin-v3/kafka-change-consumer.md", "reason": "消费者运行时的过滤、offset、合并与线程契约"}
+{"file": ".trellis/tasks/12-11-kafka-change-consumer/research/kafka-notification-contract.md", "reason": "真实消息字段、sync/change 语义与幂等要求"}

@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/plugin-v3/index.md", "reason": "核对消费者实现与宿主契约无冲突"}
+{"file": ".trellis/spec/plugin-v3/page-api-envelope.md", "reason": "核对状态 API 三键 envelope"}
+{"file": ".trellis/spec/plugin-v3/webhook-subscription.md", "reason": "核对 channel_id/token 过滤与续期重叠场景"}
+{"file": ".trellis/spec/plugin-v3/kafka-change-consumer.md", "reason": "核对消费者 offset、重试、合并与线程契约"}
+{"file": ".trellis/tasks/12-11-kafka-change-consumer/research/kafka-notification-contract.md", "reason": "核对消息过滤、幂等键与游标来源"}
