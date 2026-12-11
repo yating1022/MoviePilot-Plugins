@@ -46,6 +46,7 @@
 
 ## 4. 消费者运行时
 
+- 插件目录声明 `requirements.txt`（`kafka-python>=2.0.2`），由 MoviePilot 依赖安装器自动安装；镜像不要求预装。
 - 优先 `confluent_kafka`，缺失时回退 `kafka-python`；都缺失时状态报错、不启动。
 - `enable.auto.commit=false`；回调成功后才提交 offset。
 - 回调失败不提交，退避重试同一通知；期间不继续 poll，避免跳过。

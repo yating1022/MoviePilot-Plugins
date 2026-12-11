@@ -29,6 +29,9 @@
 2. 已安装、启用并完成 **GDriveStorage** 的 Google OAuth 授权。
 3. GDriveStorage 的根目录配置（`root_folder_id` / `root_path`）就是本插件要抓取的树根。
    如果 GDriveStorage 使用共享盘或文件夹快捷方式，本插件会自动解析。
+4. 使用 Kafka 消费时，插件目录的 `requirements.txt` 会由 MoviePilot 自动安装
+   `kafka-python`；若宿主未执行自动安装，可在容器内手动执行
+   `pip install kafka-python`。安装了 `confluent-kafka` 时会优先使用它。
 
 ## 配置项
 
@@ -127,7 +130,7 @@ Google 变更 → 中转站 → Kafka 消息 → 插件消费者
   → changes.list(pageToken) → 增量写 tree_node → 推进 changes_cursor → tree.changed
 ```
 
-- Kafka 客户端优先 `confluent-kafka`，缺失时回退 `kafka-python`；都缺失时状态 API 报错，不影响其他功能。
+- Kafka 客户端优先 `confluent-kafka`，缺失时回退 `kafka-python`；`kafka-python` 已声明在插件目录 `requirements.txt`，由宿主自动安装。都缺失时状态 API 报错，不影响其他功能。
 - 消息只表示「有变化」，不包含文件信息；插件按 `channel_id` / `channel_token` 过滤，`sync` 消息不触发。
 - 幂等键为 `channel_id + message_number`；短窗口内的多条消息合并为一次同步。
 - 增量游标独立于 `webhook_state.page_token`，失败不前进；游标失效、分页/变更超限、父链不可达或快捷方式变化时回退全量刷新。

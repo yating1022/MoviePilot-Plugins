@@ -781,6 +781,33 @@ def test_form_models_unique_and_kafka_defaults(plugin_module: Any) -> None:
         assert key in defaults
 
 
+def test_changes_status_reports_webhook_cursor(plugin_module: Any) -> None:
+    """尚未消费时，状态应显示订阅游标可用而不是「无游标」。"""
+    instance = _new_plugin(plugin_module)
+    instance.save_data(plugin_module.WEBHOOK_STATE_KEY, {
+        "channel_id": "channel-1",
+        "resource_id": "resource-1",
+        "expiration_ms": 1,
+        "page_token": "webhook-token",
+        "config_fingerprint": "fp",
+        "created_at": "",
+        "renewed_at": "",
+        "last_attempt_at": "",
+        "last_error": "",
+    })
+    data = instance.api_changes_status()["data"]
+    assert data["page_token_present"] is False
+    assert data["webhook_token_present"] is True
+    assert data["effective_token_present"] is True
+    assert data["cursor_source"] == "webhook_state"
+
+
+def test_requirements_declare_kafka_python() -> None:
+    """插件依赖清单声明 Kafka 客户端，由宿主自动安装。"""
+    text = (PLUGIN_DIR / "requirements.txt").read_text(encoding="utf-8")
+    assert "kafka-python" in text.lower()
+
+
 def test_page_number_is_corrected(plugin_module: Any) -> None:
     """页码超过总页数时回退到最后一页。"""
     instance = _new_plugin(plugin_module)

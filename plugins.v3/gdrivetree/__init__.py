@@ -1944,13 +1944,19 @@ class GDriveTree(_PluginBase):
         """返回增量同步状态，不暴露 pageToken 明文。"""
         cursor = self._load_changes_cursor()
         webhook_state = self._load_webhook_state()
+        cursor_token = bool(cursor.get("page_token"))
+        webhook_token = bool(webhook_state.get("page_token"))
         return {
             "success": True,
             "message": "增量状态已刷新",
             "data": {
-                "page_token_present": bool(cursor.get("page_token")),
-                "webhook_token_present": bool(
-                    webhook_state.get("page_token")
+                "page_token_present": cursor_token,
+                "webhook_token_present": webhook_token,
+                "effective_token_present": cursor_token or webhook_token,
+                "cursor_source": (
+                    "changes_cursor"
+                    if cursor_token
+                    else ("webhook_state" if webhook_token else "")
                 ),
                 "updated_at": cursor.get("updated_at") or "",
                 "last_sync_at": cursor.get("last_sync_at") or "",
@@ -3713,6 +3719,11 @@ class GDriveTree(_PluginBase):
                     "增量同步：游标已保存；"
                     f"最近同步 {cursor.get('last_sync_at') or '-'}；"
                     f"最近变更 {int(cursor.get('last_change_count') or 0)} 条。",
+                ))
+            elif self._load_webhook_state().get("page_token"):
+                contents.append(self._alert(
+                    "info",
+                    "增量同步：订阅游标已保存，等待首个 Kafka 通知触发拉取。",
                 ))
             else:
                 contents.append(self._alert(
