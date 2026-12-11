@@ -1,0 +1,29 @@
+{
+  "id": "kafka-change-consumer",
+  "name": "kafka-change-consumer",
+  "title": "消费 Kafka 变更通知并增量更新目录树",
+  "description": "GDriveTree 消费中转站经 Kafka 发出的 Google Drive 变更通知，按 pageToken 拉取 changes.list 并把文件变更增量入树",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "plugins.v3/gdrivetree",
+  "package": null,
+  "priority": "P2",
+  "creator": "fruits",
+  "assignee": "fruits",
+  "createdAt": "2026-12-11",
+  "completedAt": "2026-12-11",
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-11-kafka-consumer-runtime",
+    "12-11-changes-incremental-ingest"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}
