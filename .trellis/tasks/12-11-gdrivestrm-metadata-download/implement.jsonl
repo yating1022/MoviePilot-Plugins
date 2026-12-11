@@ -5,3 +5,4 @@
 {"file": ".trellis/spec/plugin-v3/strm-notification.md", "reason": "新增文件统计不得打乱现有通知聚合；元数据新增不触发 STRM 通知"}
 {"file": ".trellis/tasks/12-11-gdrivestrm-metadata-scope/research/gdrivestrm-current-contracts.md", "reason": "同步链路、tree_source 字段、GDriveStorage 下载实现与测试加载器的代码证据"}
 {"file": ".trellis/tasks/12-11-gdrivestrm-metadata-scope/design.md", "reason": "父任务定义的跨子任务契约：scopes 过滤、新表、失败隔离与配置键"}
+{"file": ".trellis/spec/plugin-v3/strm-metadata-download.md", "reason": "元数据下载的可执行契约：后缀、授权复用、差量/接管、原子写、重试、失败隔离与清理"}

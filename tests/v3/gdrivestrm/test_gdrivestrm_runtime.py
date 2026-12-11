@@ -130,6 +130,40 @@ class _StubPluginBase:
         return self._data.pop(key, None)
 
 
+class _FakeDownloader:
+    """记录调用并写入预设内容，避免真实网络请求。"""
+
+    def __init__(
+        self,
+        contents: Optional[Dict[str, bytes]] = None,
+        errors: Optional[Dict[str, Exception]] = None,
+    ) -> None:
+        self.contents = contents or {}
+        self.errors = errors or {}
+        self.calls: List[Dict[str, Any]] = []
+
+    def download(
+        self,
+        file_id: str,
+        target: Path,
+        *,
+        stop_event: Any = None,
+        max_bytes: Optional[int] = None,
+    ) -> int:
+        """写入元数据；按 file_id 注入错误。"""
+        self.calls.append({"file_id": file_id, "target": Path(target)})
+        error = self.errors.get(file_id)
+        if error is not None:
+            raise error
+        data = self.contents.get(file_id, b"meta")
+        Path(target).parent.mkdir(parents=True, exist_ok=True)
+        Path(target).write_bytes(data)
+        return len(data)
+
+    def close(self) -> None:
+        """模拟关闭。"""
+
+
 def _declarative_base() -> type[DeclarativeBase]:
     """构造独立的声明式基类。"""
 
@@ -251,7 +285,12 @@ def _video(file_id: str, path: str, name: str = "") -> Dict[str, Any]:
     }
 
 
-def _new_plugin(module: Any, output: Path, **overrides: Any) -> Any:
+def _new_plugin(
+    module: Any,
+    output: Path,
+    downloader: Optional[_FakeDownloader] = None,
+    **overrides: Any,
+) -> Any:
     """创建实例、装配两个库并建表。"""
     instance = module.GDriveStrm()
     instance._databases["GDriveStrm"] = _Database()
@@ -268,6 +307,10 @@ def _new_plugin(module: Any, output: Path, **overrides: Any) -> Any:
     # 测试直接调用 _execute，停掉后台线程并换一个空队列，避免执行时序不确定
     instance.stop_service()
     instance._queue = queue.Queue()
+    # 注入假下载器：默认成功写入，避免任何真实网络请求
+    instance._download_factory = lambda: (
+        downloader if downloader is not None else _FakeDownloader()
+    )
     return instance
 
 
@@ -753,3 +796,290 @@ def test_notify_skips_when_nothing_added(
     # 第二次全量：文件内容一致，没有新增
     _run(instance, {"kind": "full"}, plugin_module)
     assert instance.messages == []
+
+
+# ----------------------------------------------------------------------
+# 元数据下载
+# ----------------------------------------------------------------------
+def _meta(
+    file_id: str,
+    path: str,
+    *,
+    size: int = 10,
+    modified_time: float = 1.0,
+    shortcut: str = "",
+) -> Dict[str, Any]:
+    """构造元数据文件节点。"""
+    return {
+        "file_id": file_id,
+        "name": path.rsplit("/", 1)[-1],
+        "path": path,
+        "size": size,
+        "modified_time": modified_time,
+        "shortcut_target_id": shortcut,
+        "is_dir": False,
+    }
+
+
+def test_full_sync_downloads_metadata(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """全量同步同时写出 STRM 与 nfo/jpg/字幕，快捷方式用目标 ID。"""
+    downloader = _FakeDownloader({
+        "v1": b"mkv",
+        "n1": b"<nfo/>",
+        "p1": b"jpeg-bytes",
+        "s1": b"subtitle",
+        "real": b"shortcut-bytes",
+    })
+    instance = _new_plugin(plugin_module, tmp_path / "out", downloader=downloader)
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _video("v1", "/媒体库/电影/E01.mkv"),
+        _meta("n1", "/媒体库/电影/E01.nfo"),
+        _meta("p1", "/媒体库/电影/poster.jpg"),
+        _meta("s1", "/媒体库/电影/E01.zh.srt"),
+        _meta("sc", "/媒体库/电影/link.jpg", shortcut="real"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    base = tmp_path / "out" / "媒体库" / "电影"
+    assert (base / "E01.strm").exists()
+    assert (base / "E01.nfo").read_bytes() == b"<nfo/>"
+    assert (base / "poster.jpg").read_bytes() == b"jpeg-bytes"
+    assert (base / "E01.zh.srt").read_bytes() == b"subtitle"
+    assert (base / "link.jpg").read_bytes() == b"shortcut-bytes"
+    assert {call["file_id"] for call in downloader.calls} >= {
+        "n1", "p1", "s1", "real",
+    }
+    assert instance._load_meta()["status"] == "success"
+    metadata_meta = instance._load_metadata_meta()
+    assert metadata_meta["status"] == "success"
+    assert metadata_meta["added_count"] == 4
+    assert metadata_meta["record_count"] == 4
+
+
+def test_metadata_is_idempotent_and_tracks_source_change(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """重复同步跳过未变化的元数据，源变化后重新下载。"""
+    downloader = _FakeDownloader({"n1": b"<nfo/>", "p1": b"jpeg"})
+    instance = _new_plugin(plugin_module, tmp_path / "out", downloader=downloader)
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _meta("n1", "/A/E01.nfo"),
+        _meta("p1", "/A/poster.jpg"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    written = tmp_path / "out" / "A" / "E01.nfo"
+    before = written.stat().st_mtime_ns
+    _run(instance, {"kind": "full"}, plugin_module)
+    assert written.stat().st_mtime_ns == before
+    assert instance._load_metadata_meta()["skipped_count"] == 2
+
+    with instance._databases["GDriveTree"].engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE tree_node SET size = 5, modified_time = 9.0 "
+                "WHERE file_id = 'n1'"
+            )
+        )
+    _run(instance, {"kind": "diff"}, plugin_module)
+    metadata_meta = instance._load_metadata_meta()
+    assert metadata_meta["updated_count"] == 1
+    assert metadata_meta["skipped_count"] == 1
+
+
+def test_metadata_failure_is_isolated_from_strm(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """单文件下载失败只记错误，STRM 仍为成功。"""
+    downloader = _FakeDownloader(
+        errors={"n1": plugin_module.GDriveDownloadError("boom")}
+    )
+    instance = _new_plugin(plugin_module, tmp_path / "out", downloader=downloader)
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _video("v1", "/A/E01.mkv"),
+        _meta("n1", "/A/E01.nfo"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    assert (tmp_path / "out" / "A" / "E01.strm").exists()
+    assert instance._load_meta()["status"] == "success"
+    metadata_meta = instance._load_metadata_meta()
+    assert metadata_meta["status"] == "failed"
+    assert metadata_meta["error_count"] >= 1
+    assert "E01.nfo" in metadata_meta["error"]
+    assert not (tmp_path / "out" / "A" / "E01.nfo").exists()
+
+
+def test_metadata_partial_failure_keeps_success(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """部分文件失败时其余照常下载，阶段状态仍为成功并记录错误。"""
+    downloader = _FakeDownloader(
+        errors={"n1": plugin_module.GDriveDownloadError("boom")}
+    )
+    instance = _new_plugin(plugin_module, tmp_path / "out", downloader=downloader)
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _meta("n1", "/A/bad.nfo"),
+        _meta("n2", "/A/good.nfo"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    out = tmp_path / "out" / "A"
+    assert not (out / "bad.nfo").exists()
+    assert (out / "good.nfo").exists()
+    metadata_meta = instance._load_metadata_meta()
+    assert metadata_meta["status"] == "success"
+    assert metadata_meta["added_count"] == 1
+    assert metadata_meta["error_count"] == 1
+
+
+def test_metadata_auth_failure_marks_stage_failed(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """授权缺失时元数据阶段失败，STRM 不受影响。"""
+
+    def _raise_auth() -> Any:
+        raise plugin_module.GDriveDownloadAuthError("缺少 refresh_token")
+
+    instance = _new_plugin(plugin_module, tmp_path / "out")
+    instance._download_factory = _raise_auth
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _video("v1", "/A/E01.mkv"),
+        _meta("n1", "/A/E01.nfo"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    assert (tmp_path / "out" / "A" / "E01.strm").exists()
+    assert instance._load_meta()["status"] == "success"
+    metadata_meta = instance._load_metadata_meta()
+    assert metadata_meta["status"] == "failed"
+    assert "refresh_token" in metadata_meta["error"]
+
+
+def test_metadata_disabled_or_empty_extensions(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """关闭开关或清空后缀时不下载元数据，行为与改造前一致。"""
+    for index, overrides in enumerate((
+        {"metadata_enabled": False},
+        {"metadata_extensions": ""},
+    )):
+        downloader = _FakeDownloader()
+        out = tmp_path / f"out-{index}"
+        instance = _new_plugin(
+            plugin_module,
+            out,
+            downloader=downloader,
+            **overrides,
+        )
+        _seed_tree(instance._databases["GDriveTree"], [
+            {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+            _video("v1", "/A/E01.mkv"),
+            _meta("n1", "/A/E01.nfo"),
+        ])
+        _run(instance, {"kind": "full"}, plugin_module)
+        assert (out / "A" / "E01.strm").exists()
+        assert not (out / "A" / "E01.nfo").exists()
+        assert downloader.calls == []
+        assert instance._load_metadata_meta() == {}
+
+
+def test_metadata_cleanup_removes_recorded_only(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """源节点消失后删除记录内元数据，用户手动文件不受影响。"""
+    downloader = _FakeDownloader()
+    instance = _new_plugin(plugin_module, tmp_path / "out", downloader=downloader)
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _video("v1", "/A/E01.mkv"),
+        _meta("n1", "/A/E01.nfo"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    out = tmp_path / "out" / "A"
+    assert (out / "E01.nfo").exists()
+    user_file = out / "user.nfo"
+    user_file.write_bytes(b"user")
+
+    with instance._databases["GDriveTree"].engine.begin() as connection:
+        connection.execute(
+            text("DELETE FROM tree_node WHERE file_id = 'n1'")
+        )
+    _run(instance, {"kind": "diff"}, plugin_module)
+    assert not (out / "E01.nfo").exists()
+    assert user_file.read_bytes() == b"user"
+    metadata_meta = instance._load_metadata_meta()
+    assert metadata_meta["removed_count"] == 1
+    assert metadata_meta["record_count"] == 0
+
+
+def test_metadata_respects_scope_prefixes(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """元数据同样受生效目录约束。"""
+    downloader = _FakeDownloader()
+    instance = _new_plugin(
+        plugin_module,
+        tmp_path / "out",
+        downloader=downloader,
+        scope_prefixes="/媒体库/电影",
+    )
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _meta("in", "/媒体库/电影/a.nfo"),
+        _meta("out", "/媒体库/电影2/b.nfo"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    out = tmp_path / "out"
+    assert (out / "媒体库" / "电影" / "a.nfo").exists()
+    assert not (out / "媒体库" / "电影2" / "b.nfo").exists()
+    assert instance._load_metadata_meta()["record_count"] == 1
+
+
+def test_event_added_downloads_metadata(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """事件新增元数据节点时立即下载。"""
+    downloader = _FakeDownloader()
+    instance = _new_plugin(plugin_module, tmp_path / "out", downloader=downloader)
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+    ])
+    _run(
+        instance,
+        {
+            "kind": "event",
+            "payload": {
+                "added": [_meta("n1", "/A/E01.nfo")],
+            },
+        },
+        plugin_module,
+    )
+    assert (tmp_path / "out" / "A" / "E01.nfo").exists()
+    assert instance._load_metadata_meta()["added_count"] == 1
+
+
+def test_clear_removes_metadata_records_but_keeps_files(
+    tmp_path: Path, plugin_module: Any
+) -> None:
+    """清空记录时同时清掉元数据记录，但不删除磁盘文件。"""
+    downloader = _FakeDownloader()
+    instance = _new_plugin(plugin_module, tmp_path / "out", downloader=downloader)
+    _seed_tree(instance._databases["GDriveTree"], [
+        {"file_id": "root", "name": "Root", "path": "/", "is_dir": True},
+        _video("v1", "/A/E01.mkv"),
+        _meta("n1", "/A/E01.nfo"),
+    ])
+    _run(instance, {"kind": "full"}, plugin_module)
+    written = tmp_path / "out" / "A" / "E01.nfo"
+    assert written.exists()
+    assert instance._load_metadata_meta()["record_count"] == 1
+
+    result = instance.api_clear()
+    assert result["success"] is True
+    assert result["data"]["metadata_deleted"] == 1
+    assert instance._load_metadata_records() == {}
+    assert instance._load_metadata_meta()["status"] == "idle"
+    assert written.exists()

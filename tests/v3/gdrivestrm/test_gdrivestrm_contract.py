@@ -79,7 +79,7 @@ def test_plugin_identity_attributes() -> None:
     class_node = _class_node(_tree(), "GDriveStrm")
     version = _class_attr(class_node, "plugin_version")
     prefix = _class_attr(class_node, "plugin_config_prefix")
-    assert isinstance(version, ast.Constant) and version.value == "1.2.1"
+    assert isinstance(version, ast.Constant) and version.value == "1.3.0"
     assert isinstance(prefix, ast.Constant) and prefix.value == "gdrivestrm_"
 
 
@@ -112,7 +112,7 @@ def test_get_api_returns_exactly_three_keys() -> None:
 
 
 def test_database_models_are_declared() -> None:
-    """必须声明两张插件自有表并交给宿主建表。"""
+    """必须声明插件自有表（STRM 与元数据）并交给宿主建表。"""
     tree = _tree()
     class_node = _class_node(tree, "GDriveStrm")
     get_models = _method_node(class_node, "get_database_models")
@@ -126,11 +126,18 @@ def test_database_models_are_declared() -> None:
         for element in list_returns[0].elts
         if isinstance(element, ast.Name)
     }
-    assert names == {"StrmMeta", "StrmRecord"}
+    assert names == {
+        "StrmMeta",
+        "StrmRecord",
+        "MetadataMeta",
+        "MetadataRecord",
+    }
 
     for model_name, table_name in (
         ("StrmMeta", "strm_meta"),
         ("StrmRecord", "strm_record"),
+        ("MetadataMeta", "metadata_meta"),
+        ("MetadataRecord", "metadata_record"),
     ):
         model = _class_node(tree, model_name)
         base_names = {base.id for base in model.bases if isinstance(base, ast.Name)}
@@ -155,7 +162,7 @@ def test_package_entry_matches_plugin() -> None:
     """package.v3.json 的版本、历史与图标必须一致。"""
     manifest = json.loads(PACKAGE_PATH.read_text(encoding="utf-8"))
     entry = manifest["GDriveStrm"]
-    assert entry["version"] == "1.2.1"
+    assert entry["version"] == "1.3.0"
     assert "v1.0.2" in entry["history"]
     assert (ICONS_DIR / entry["icon"]).exists()
 
@@ -186,6 +193,49 @@ def test_scope_prefixes_declared_in_config_and_form() -> None:
         isinstance(node, ast.Dict) and "scope_prefixes" in _dict_keys(node)
         for node in ast.walk(form)
     )
+
+
+def test_metadata_config_declared_in_config_and_form() -> None:
+    """元数据配置必须出现在归一化、表单控件与表单默认值中。"""
+    class_node = _class_node(_tree(), "GDriveStrm")
+    normalize = _method_node(class_node, "_normalize_config")
+    keys = set()
+    for node in _return_dicts(normalize):
+        keys |= _dict_keys(node)
+    for key in ("metadata_enabled", "metadata_extensions", "source_plugin_id"):
+        assert key in keys, key
+
+    form = _method_node(class_node, "get_form")
+    models = {
+        value.value
+        for node in ast.walk(form)
+        if isinstance(node, ast.Dict)
+        for key, value in zip(node.keys, node.values)
+        if isinstance(key, ast.Constant)
+        and key.value == "model"
+        and isinstance(value, ast.Constant)
+        and isinstance(value.value, str)
+    }
+    for key in ("metadata_enabled", "metadata_extensions", "source_plugin_id"):
+        assert key in models, key
+    default_keys = set()
+    for node in ast.walk(form):
+        if isinstance(node, ast.Dict):
+            default_keys |= _dict_keys(node)
+    for key in ("metadata_enabled", "metadata_extensions", "source_plugin_id"):
+        assert key in default_keys, key
+
+
+def test_metadata_modules_have_no_forbidden_imports() -> None:
+    """新增纯逻辑模块只使用标准库与包内相对导入。"""
+    for name in ("metadata_mapper.py", "gdrive_download.py", "metadata_syncer.py"):
+        path = PLUGIN_PATH.parent / name
+        assert path.exists(), name
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                for prefix in FORBIDDEN_IMPORT_PREFIXES:
+                    assert not node.module.startswith(prefix), node.module
 
 
 def test_no_forbidden_imports() -> None:

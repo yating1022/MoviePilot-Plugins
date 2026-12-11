@@ -3,7 +3,7 @@
   "name": "gdrivestrm-metadata-download",
   "title": "GDriveStrm 元数据下载",
   "description": "把 jpg/nfo/字幕等元数据按目录结构下载到 STRM 输出目录",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": null,

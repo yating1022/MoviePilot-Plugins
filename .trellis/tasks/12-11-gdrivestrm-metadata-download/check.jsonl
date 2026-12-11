@@ -2,3 +2,4 @@
 {"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "下载客户端参照 GDriveStorage 但不得跨插件 import；路径裁剪/截断/原子写必须复用现有实现"}
 {"file": ".trellis/spec/plugin-v3/plugin-database-and-config-sharing.md", "reason": "检查事务边界、单行 meta、配置缺省兼容与授权只读"}
 {"file": ".trellis/spec/plugin-v3/strm-content-modes.md", "reason": "检查元数据是否误改 STRM 内容模式/路径前缀/截断契约"}
+{"file": ".trellis/spec/plugin-v3/strm-metadata-download.md", "reason": "按契约核对同路径换 ID、未记录同名文件、授权失败隔离与事件过滤"}
