@@ -601,7 +601,8 @@ def test_archive_event_accepts_storage_instance_id(
         lambda target, args, name, daemon: type(
             "ImmediateThread",
             (),
-            {"start": lambda self: calls.append(args)},
+            # args = (绑定方法, 业务参数...)
+            {"start": lambda self: calls.append(args[1:])},
         )(),
     )
     instance.on_transfer_complete(_Event())
@@ -806,6 +807,27 @@ def test_requirements_declare_kafka_python() -> None:
     """插件依赖清单声明 Kafka 客户端，由宿主自动安装。"""
     text = (PLUGIN_DIR / "requirements.txt").read_text(encoding="utf-8")
     assert "kafka-python" in text.lower()
+
+
+def test_refresh_thread_inherits_contextvars(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """刷新线程继承调用方 ContextVar（宿主插件日志等级绑定）。"""
+    instance = _new_plugin(plugin_module)
+    level_var = plugin_module.contextvars.ContextVar(
+        "test_plugin_level", default="none"
+    )
+    seen: List[str] = []
+
+    def fake_run(stop_event: Any, lock: Any) -> None:
+        seen.append(level_var.get())
+        lock.release()
+
+    monkeypatch.setattr(instance, "_run_refresh", fake_run)
+    level_var.set("DEBUG")
+    assert instance.start_refresh() is True
+    instance._thread.join(timeout=2)
+    assert seen == ["DEBUG"]
 
 
 def test_debug_logs_tree_paths(plugin_module: Any) -> None:

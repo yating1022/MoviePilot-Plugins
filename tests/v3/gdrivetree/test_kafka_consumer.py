@@ -331,3 +331,25 @@ def test_runtime_does_not_commit_on_failure(monkeypatch) -> None:
     time.sleep(0.05)
     runtime.stop(timeout=2)
     assert adapter.commits == 0
+
+
+def test_runtime_inherits_contextvars(monkeypatch) -> None:
+    """后台线程继承调用方的 ContextVar（宿主插件日志等级绑定）。"""
+    change = {
+        "value": json.dumps(_notification(channel_id="cid-1")).encode(),
+        "error": None,
+    }
+    adapter = _ScriptedAdapter([change])
+    monkeypatch.setattr(kafka, "build_consumer", lambda settings: (adapter, "fake"))
+    level_var = kafka.contextvars.ContextVar("test_plugin_level", default="none")
+    seen = []
+    runtime = ConsumerRuntime(
+        _settings(),
+        lambda notification: seen.append(level_var.get()) or True,
+        channel_ids_provider=lambda: ["cid-1"],
+    )
+    level_var.set("DEBUG")
+    runtime.start()
+    assert _wait_until(lambda: seen)
+    runtime.stop(timeout=2)
+    assert seen == ["DEBUG"]

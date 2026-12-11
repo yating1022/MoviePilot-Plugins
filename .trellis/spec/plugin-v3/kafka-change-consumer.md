@@ -116,6 +116,7 @@ supportsAllDrives=true, includeItemsFromAllDrives=true, spaces=drive
 - INFO：刷新/归档/Kafka 增量只输出汇总计数。
 - DEBUG：逐条输出本次入树、更新、删除的节点路径与 `file_id`；单次最多 200 条，超出后提示省略数量。
 - 通过宿主的插件日志级别设置切换，不新增配置项。
+- 宿主用 `ContextVar` 绑定当前插件实例；刷新/归档/Kafka/Webhook 线程创建时必须 `contextvars.copy_context().run` 继承调用方上下文，否则日志级别过滤会回落到全局等级。
 
 ## 11. 验收
 

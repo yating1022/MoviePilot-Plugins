@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import contextvars
 import re
 import threading
 import time
@@ -362,7 +363,7 @@ class GDriveTree(_PluginBase):
         "复用 Google Drive 存储插件的授权配置，一次性拉取文件元数据并在本地建树，"
         "把指定根目录的目录树持久化到插件自有数据库，支持手动和定时刷新。"
     )
-    plugin_version = "1.3.2"
+    plugin_version = "1.3.3"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "gdrivetree_"
@@ -1212,9 +1213,11 @@ class GDriveTree(_PluginBase):
         stop_event = threading.Event()
         self._webhook_stop_event = stop_event
         try:
+            # 继承调用方的 ContextVar（宿主用其绑定插件实例日志等级）。
+            context = contextvars.copy_context()
             thread = threading.Thread(
-                target=self._run_webhook_task,
-                args=(stop_event, intent, force),
+                target=context.run,
+                args=(self._run_webhook_task, stop_event, intent, force),
                 name="GDriveTree-webhook",
                 daemon=True,
             )
@@ -1997,8 +2000,8 @@ class GDriveTree(_PluginBase):
                 error="",
             )
             thread = threading.Thread(
-                target=self._run_refresh,
-                args=(event, self._refresh_lock),
+                target=contextvars.copy_context().run,
+                args=(self._run_refresh, event, self._refresh_lock),
                 name="GDriveTree-refresh",
                 daemon=True,
             )
@@ -2181,8 +2184,14 @@ class GDriveTree(_PluginBase):
         if not file_id and not path:
             return
         threading.Thread(
-            target=self._handle_event_target,
-            args=(file_id, path, history_id, storage),
+            target=contextvars.copy_context().run,
+            args=(
+                self._handle_event_target,
+                file_id,
+                path,
+                history_id,
+                storage,
+            ),
             name="GDriveTree-archive-event",
             daemon=True,
         ).start()
@@ -2264,7 +2273,8 @@ class GDriveTree(_PluginBase):
         if self._archive_lock.locked():
             return False
         thread = threading.Thread(
-            target=self.scan_archive,
+            target=contextvars.copy_context().run,
+            args=(self.scan_archive,),
             name="GDriveTree-archive",
             daemon=True,
         )

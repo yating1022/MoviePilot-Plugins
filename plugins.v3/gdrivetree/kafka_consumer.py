@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import importlib
+import contextvars
 import json
 import threading
 import time
@@ -439,7 +440,8 @@ class ConsumerRuntime:
             return False
         self._stop = threading.Event()
         self._thread = threading.Thread(
-            target=self._run,
+            target=contextvars.copy_context().run,
+            args=(self._run,),
             name="GDriveTree-kafka",
             daemon=True,
         )
