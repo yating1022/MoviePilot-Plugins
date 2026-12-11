@@ -16,3 +16,4 @@
 | [Archive Name Matching](./archive-name-matching.md) | 归档路径映射回目录树时的名称等价匹配：归一化层级、唯一命中、歧义拒绝与候选名错误输出 |
 | [STRM Notification](./strm-notification.md) | 新增 STRM 后的媒体卡片通知：按剧集+季度分组、上限与汇总、海报来源、失败降级 |
 | [Webhook Subscription](./webhook-subscription.md) | `changes.watch` 渠道注册/续期/停止、空 body 回调契约、稳定路由 Token 与 pageToken 语义 |
+| [Kafka Change Consumer](./kafka-change-consumer.md) | 消费变更通知、独立游标、`changes.list` 增量入树、幂等/合并触发与全量回退 |

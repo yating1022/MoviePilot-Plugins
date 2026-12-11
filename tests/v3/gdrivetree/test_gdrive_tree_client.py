@@ -16,6 +16,7 @@ GDriveTreeClient = client_module.GDriveTreeClient
 GDriveTreeError = errors.GDriveTreeError
 GDriveTreeAuthError = errors.GDriveTreeAuthError
 GDriveTreeCancelled = errors.GDriveTreeCancelled
+GDriveTreeChangesTruncated = errors.GDriveTreeChangesTruncated
 
 FOLDER = "application/vnd.google-apps.folder"
 SHORTCUT = "application/vnd.google-apps.shortcut"
@@ -540,3 +541,58 @@ def test_stop_channel_sends_json_body() -> None:
         "resourceId": "resource-1",
     }
     assert call["headers"]["Content-Type"].startswith("application/json")
+
+
+def test_list_changes_paginates_and_returns_token() -> None:
+    """changes.list 分页并返回 newStartPageToken。"""
+    transport = FakeTransport([
+        _token(),
+        FakeResponse(payload={
+            "changes": [{"fileId": "f1"}],
+            "nextPageToken": "p2",
+        }),
+        FakeResponse(payload={
+            "changes": [{"fileId": "f2"}],
+            "newStartPageToken": "next-start",
+        }),
+    ])
+    changes, token = _make_client(transport).list_changes(page_token="start")
+    assert [item["fileId"] for item in changes] == ["f1", "f2"]
+    assert token == "next-start"
+    first = transport.calls[1]["params"]
+    assert first["pageToken"] == "start"
+    assert first["includeRemoved"] == "true"
+    assert first["supportsAllDrives"] == "true"
+    assert first["includeItemsFromAllDrives"] == "true"
+    assert "changes(" in first["fields"]
+    assert transport.calls[2]["params"]["pageToken"] == "p2"
+
+
+def test_list_changes_requires_new_start_token() -> None:
+    """缺少 newStartPageToken 时抛错，避免游标断档。"""
+    transport = FakeTransport([
+        _token(),
+        FakeResponse(payload={"changes": []}),
+    ])
+    with pytest.raises(GDriveTreeChangesTruncated):
+        _make_client(transport).list_changes(page_token="start")
+
+
+def test_list_changes_stops_after_max_pages() -> None:
+    """超过最大页数时中止。"""
+    transport = FakeTransport([
+        _token(),
+        FakeResponse(payload={"changes": [], "nextPageToken": "p2"}),
+        FakeResponse(payload={"changes": [], "nextPageToken": "p3"}),
+    ])
+    with pytest.raises(GDriveTreeChangesTruncated):
+        _make_client(transport).list_changes(
+            page_token="start", max_pages=2,
+        )
+
+
+def test_list_changes_rejects_empty_page_token() -> None:
+    """pageToken 为空时本地拒绝。"""
+    transport = FakeTransport([])
+    with pytest.raises(GDriveTreeError):
+        _make_client(transport).list_changes(page_token="")

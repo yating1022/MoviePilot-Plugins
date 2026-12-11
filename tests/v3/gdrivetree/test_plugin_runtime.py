@@ -630,6 +630,9 @@ class _FakeClient:
             raise _FakeClient.error
         return _sample_files(), 1
 
+    def get_start_page_token(self, **kwargs: Any) -> str:
+        return "cursor-new"
+
     def close(self) -> None:
         pass
 
@@ -648,6 +651,32 @@ def test_full_refresh_orchestration(plugin_module: Any, monkeypatch: Any) -> Non
     monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeClient)
     assert instance.start_refresh() is True
     instance._thread.join(timeout=5)
+
+
+def test_full_refresh_resets_changes_cursor_when_kafka_enabled(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """开启 Kafka 时，全量刷新成功后重置增量游标。"""
+    monkeypatch.setattr(
+        plugin_module.GDriveTree,
+        "_start_kafka_runtime",
+        lambda self: False,
+    )
+    instance = _new_plugin(plugin_module, {
+        "enabled": True,
+        "kafka_enabled": True,
+        "kafka_brokers": "kafka:9092",
+        "kafka_topic": "changes",
+    })
+    _FakeClient.fail = False
+    _FakeClient.root_info = plugin_module.RootInfo(
+        file_id="root", name="Root", drive_id="", corpora="user"
+    )
+    monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeClient)
+    assert instance.start_refresh() is True
+    instance._thread.join(timeout=5)
+    cursor = instance.get_data(plugin_module.CHANGES_CURSOR_KEY)
+    assert cursor["page_token"] == "cursor-new"
     meta = instance._load_meta()
     assert meta["status"] == "success"
     assert meta["node_count"] == 3
@@ -712,6 +741,44 @@ def test_source_config_normalizes_share_links(plugin_module: Any) -> None:
     source = instance._read_source_config()
     assert source["root_folder_id"] == "FOLDER123"
     assert source["shared_drive_id"] == "DRIVE456"
+
+
+def test_form_models_unique_and_kafka_defaults(plugin_module: Any) -> None:
+    """配置表单模型不重复，Kafka 字段有默认值。"""
+    instance = _new_plugin(plugin_module)
+    form, defaults = instance.get_form()
+    models: List[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            props = node.get("props")
+            if isinstance(props, dict) and "model" in props:
+                models.append(str(props["model"]))
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(form)
+    assert len(models) == len(set(models))
+    for key in (
+        "kafka_enabled",
+        "kafka_brokers",
+        "kafka_topic",
+        "kafka_group_id",
+        "kafka_client_id",
+        "kafka_security_protocol",
+        "kafka_sasl_mechanism",
+        "kafka_username",
+        "kafka_password",
+        "kafka_extra_channel_ids",
+        "kafka_debounce_ms",
+        "kafka_poll_timeout_ms",
+        "kafka_max_changes_pages",
+        "kafka_max_changes",
+    ):
+        assert key in defaults
 
 
 def test_page_number_is_corrected(plugin_module: Any) -> None:
@@ -1516,3 +1583,356 @@ def test_archive_scan_reports_missing_file_with_existing_dirs(
     assert row is not None and row.path == "/电视剧/Show/Season 5/"
     assert link.status == "failed"
     assert link.node_count == 1
+
+
+class _FakeChangeClient:
+    """变更父链解析用的假客户端。"""
+
+    def __init__(self, files: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
+        self.files = files or {}
+
+    def get_file(self, file_id: str, fields: str = "") -> Dict[str, Any]:
+        return self.files[file_id]
+
+
+def _change(
+    file_id: str,
+    *,
+    name: str = "",
+    mime_type: str = "video/x-matroska",
+    parents: Optional[List[str]] = None,
+    removed: bool = False,
+    trashed: bool = False,
+    size: str = "10",
+) -> Dict[str, Any]:
+    """构造 changes.list 的 Change 对象。"""
+    payload: Dict[str, Any] = {"fileId": file_id, "changeType": "file"}
+    if removed:
+        payload["removed"] = True
+        return payload
+    payload["removed"] = False
+    payload["file"] = {
+        "id": file_id,
+        "name": name or file_id,
+        "mimeType": mime_type,
+        "parents": parents or [],
+        "size": size,
+        "trashed": trashed,
+        "modifiedTime": "2026-12-11T00:00:00.000Z",
+        "createdTime": "2026-12-10T00:00:00.000Z",
+    }
+    return payload
+
+
+def _apply_changes(instance: Any, changes: List[Dict[str, Any]], client: Any = None):
+    """调用增量应用并返回变更集。"""
+    return instance._apply_changes(
+        client or _FakeChangeClient(),
+        changes,
+        root_id="root",
+        root_path="/",
+    )
+
+
+def test_apply_changes_adds_file(plugin_module: Any) -> None:
+    """新文件按父目录路径入树。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    added, updated, removed = _apply_changes(instance, [
+        _change("f2", name="b.mkv", parents=["d1"], size="20"),
+    ])
+    assert [node.file_id for node in added] == ["f2"]
+    assert added[0].path == "/Movies/b.mkv"
+    assert updated == [] and removed == []
+    with instance._session() as session:
+        row = session.scalar(
+            select(plugin_module.TreeNode).where(
+                plugin_module.TreeNode.file_id == "f2"
+            )
+        )
+    assert row is not None
+    assert row.path == "/Movies/b.mkv"
+    assert row.size == 20
+
+
+def test_apply_changes_moves_file(plugin_module: Any) -> None:
+    """文件移动到根目录后路径更新。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    added, updated, removed = _apply_changes(instance, [
+        _change("f1", name="a.mkv", parents=["root"]),
+    ])
+    assert added == [] and removed == []
+    assert [node.file_id for node in updated] == ["f1"]
+    with instance._session() as session:
+        row = session.scalar(
+            select(plugin_module.TreeNode).where(
+                plugin_module.TreeNode.file_id == "f1"
+            )
+        )
+    assert row is not None and row.path == "/a.mkv"
+
+
+def test_apply_changes_renames_folder_and_descendants(plugin_module: Any) -> None:
+    """目录重命名后子树路径与深度同步更新。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    added, updated, removed = _apply_changes(instance, [
+        _change("d1", name="Films", mime_type=FOLDER, parents=["root"]),
+    ])
+    assert added == [] and removed == []
+    updated_ids = {node.file_id for node in updated}
+    assert updated_ids == {"d1", "f1"}
+    with instance._session() as session:
+        rows = {
+            row.file_id: row
+            for row in session.scalars(select(plugin_module.TreeNode))
+        }
+    assert rows["d1"].path == "/Films/"
+    assert rows["f1"].path == "/Films/a.mkv"
+    assert rows["f1"].depth == rows["d1"].depth + 1
+
+
+def test_apply_changes_removes_file_and_folder_tree(plugin_module: Any) -> None:
+    """删除文件；删除目录时清理整棵子树。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    _, _, removed = _apply_changes(instance, [_change("f1", removed=True)])
+    assert removed == [("f1", "/Movies/a.mkv")]
+    with instance._session() as session:
+        assert session.scalar(
+            select(plugin_module.TreeNode).where(
+                plugin_module.TreeNode.file_id == "f1"
+            )
+        ) is None
+
+    _, _, removed = _apply_changes(instance, [_change("d1", removed=True)])
+    assert {item[0] for item in removed} == {"d1"}
+    with instance._session() as session:
+        rows = list(session.scalars(select(plugin_module.TreeNode)))
+    assert {row.file_id for row in rows} == {"root"}
+
+
+def test_apply_changes_trash_respects_include_trashed(plugin_module: Any) -> None:
+    """未开启包含回收站时，trashed 文件按删除处理。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    _, _, removed = _apply_changes(instance, [
+        _change("f1", trashed=True, parents=["d1"]),
+    ])
+    assert removed == [("f1", "/Movies/a.mkv")]
+
+    keep = _new_plugin(plugin_module, {"enabled": True, "include_trashed": True})
+    _save(plugin_module, keep)
+    added, updated, removed = _apply_changes(keep, [
+        _change("f1", trashed=True, parents=["d1"]),
+    ])
+    assert removed == []
+    assert updated and updated[0].trashed is True
+
+
+def test_apply_changes_builds_missing_ancestors(plugin_module: Any) -> None:
+    """父目录尚未入树时向上补建可连接根节点的目录。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    client = _FakeChangeClient({
+        "d2": {
+            "id": "d2",
+            "name": "New",
+            "mimeType": FOLDER,
+            "parents": ["d1"],
+        },
+    })
+    added, updated, removed = _apply_changes(instance, [
+        _change("f3", name="c.mkv", parents=["d2"]),
+    ], client)
+    assert {node.file_id for node in added} == {"d2", "f3"}
+    with instance._session() as session:
+        rows = {
+            row.file_id: row
+            for row in session.scalars(select(plugin_module.TreeNode))
+        }
+    assert rows["d2"].path == "/Movies/New/"
+    assert rows["f3"].path == "/Movies/New/c.mkv"
+    assert removed == []
+
+
+def test_apply_changes_ignores_out_of_root(plugin_module: Any) -> None:
+    """根范围外的文件不写入。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    client = _FakeChangeClient({
+        "outside": {
+            "id": "outside",
+            "name": "Outside",
+            "mimeType": FOLDER,
+            "parents": [],
+        },
+    })
+    added, updated, removed = _apply_changes(instance, [
+        _change("f4", name="d.mkv", parents=["outside"]),
+    ], client)
+    assert added == [] and updated == [] and removed == []
+
+
+def test_apply_changes_removes_node_moved_out_of_root(
+    plugin_module: Any,
+) -> None:
+    """已在树中的节点移出根范围后应删除，避免残留。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    client = _FakeChangeClient({
+        "outside": {
+            "id": "outside",
+            "name": "Outside",
+            "mimeType": FOLDER,
+            "parents": [],
+        },
+    })
+    added, updated, removed = _apply_changes(instance, [
+        _change("f1", name="a.mkv", parents=["outside"]),
+    ], client)
+    assert added == [] and updated == []
+    assert removed == [("f1", "/Movies/a.mkv")]
+    with instance._session() as session:
+        assert session.scalar(
+            select(plugin_module.TreeNode).where(
+                plugin_module.TreeNode.file_id == "f1"
+            )
+        ) is None
+
+
+def test_apply_changes_falls_back_for_shortcut(plugin_module: Any) -> None:
+    """快捷方式变更要求回退全量刷新。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    with pytest.raises(plugin_module._ChangesFallbackRequired):
+        _apply_changes(instance, [
+            _change("s1", name="link", mime_type=SHORTCUT, parents=["d1"]),
+        ])
+
+
+def test_apply_changes_falls_back_for_root_change(plugin_module: Any) -> None:
+    """根节点自身变化要求回退全量刷新。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    with pytest.raises(plugin_module._ChangesFallbackRequired):
+        _apply_changes(instance, [
+            _change("root", name="Renamed", mime_type=FOLDER, parents=[]),
+        ])
+
+
+def test_apply_changes_rolls_back_on_fallback(plugin_module: Any) -> None:
+    """回退全量时不得留下本批已写入的半成品。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    with pytest.raises(plugin_module._ChangesFallbackRequired):
+        _apply_changes(instance, [
+            _change("f9", name="x.mkv", parents=["root"]),
+            _change("s1", name="link", mime_type=SHORTCUT, parents=["root"]),
+        ])
+    with instance._session() as session:
+        row = session.scalar(
+            select(plugin_module.TreeNode).where(
+                plugin_module.TreeNode.file_id == "f9"
+            )
+        )
+    assert row is None
+
+
+class _FakeIngestClient:
+    """增量入树用的假客户端。"""
+
+    captured: Dict[str, Any] = {}
+    error: Optional[BaseException] = None
+
+    def __init__(self, **kwargs: Any) -> None:
+        pass
+
+    def get_start_page_token(self, **kwargs: Any) -> str:
+        return "start-token"
+
+    def list_changes(self, **kwargs: Any) -> Any:
+        type(self).captured["stop_event"] = kwargs.get("stop_event")
+        if type(self).error is not None:
+            raise type(self).error
+        return [], "next-token"
+
+    def close(self) -> None:
+        pass
+
+
+def test_init_plugin_resets_stop_event(plugin_module: Any) -> None:
+    """重新初始化后停止事件必须复位，否则增量同步会被误判为取消。"""
+    instance = _new_plugin(plugin_module)
+    assert instance._stop_event.is_set() is False
+    instance.stop_service()
+    assert instance._stop_event.is_set() is True
+    instance.init_plugin({"enabled": True})
+    assert instance._stop_event.is_set() is False
+
+
+def test_changes_ingest_runs_after_init(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """初始化后的增量同步不应带着已 set 的停止事件。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    instance.save_data(plugin_module.CHANGES_CURSOR_KEY, {"page_token": "t0"})
+    _FakeIngestClient.error = None
+    _FakeIngestClient.captured = {}
+    monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeIngestClient)
+    assert instance._run_changes_ingest({}) is True
+    stop_event = _FakeIngestClient.captured["stop_event"]
+    assert stop_event is not None and stop_event.is_set() is False
+    cursor = instance.get_data(plugin_module.CHANGES_CURSOR_KEY)
+    assert cursor["page_token"] == "next-token"
+
+
+def test_changes_ingest_pagination_overrun_falls_back(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """分页超限时回退全量刷新且不推进游标。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    instance.save_data(plugin_module.CHANGES_CURSOR_KEY, {"page_token": "t0"})
+    _FakeIngestClient.error = plugin_module.GDriveTreeChangesTruncated(
+        "changes.list 超过 1 页"
+    )
+    monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeIngestClient)
+    calls: List[bool] = []
+    monkeypatch.setattr(
+        instance, "start_refresh", lambda: calls.append(True) or True,
+    )
+    try:
+        assert instance._run_changes_ingest({}) is False
+    finally:
+        _FakeIngestClient.error = None
+    assert calls == [True]
+    cursor = instance.get_data(plugin_module.CHANGES_CURSOR_KEY)
+    assert cursor["page_token"] == "t0"
+    assert "超过 1 页" in cursor["last_error"]
+
+
+def test_changes_ingest_stopping_skips_fallback_refresh(
+    plugin_module: Any, monkeypatch: Any
+) -> None:
+    """停用过程中触发的回退不得再启动全量刷新线程。"""
+    instance = _new_plugin(plugin_module)
+    _save(plugin_module, instance)
+    instance.save_data(plugin_module.CHANGES_CURSOR_KEY, {"page_token": "t0"})
+    instance._stop_event.set()
+    _FakeIngestClient.error = plugin_module.GDriveTreeChangesTruncated(
+        "changes.list 超过 1 页"
+    )
+    monkeypatch.setattr(plugin_module, "GDriveTreeClient", _FakeIngestClient)
+    calls: List[bool] = []
+    monkeypatch.setattr(
+        instance, "start_refresh", lambda: calls.append(True) or True,
+    )
+    try:
+        assert instance._run_changes_ingest({}) is False
+    finally:
+        _FakeIngestClient.error = None
+    assert calls == []
+

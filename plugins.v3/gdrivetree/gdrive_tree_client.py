@@ -14,7 +14,12 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
-from .errors import GDriveTreeAuthError, GDriveTreeCancelled, GDriveTreeError
+from .errors import (
+    GDriveTreeAuthError,
+    GDriveTreeCancelled,
+    GDriveTreeChangesTruncated,
+    GDriveTreeError,
+)
 from .tree_builder import FOLDER_MIME, SHORTCUT_MIME
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -28,6 +33,15 @@ FILE_FIELDS = (
 )
 RETRY_STATUS = {429, 500, 502, 503, 504}
 MAX_RETRIES = 3
+
+CHANGE_FILE_FIELDS = (
+    "id,name,mimeType,parents,size,modifiedTime,createdTime,"
+    "md5Checksum,trashed,driveId,shortcutDetails"
+)
+CHANGE_LIST_FIELDS = (
+    "nextPageToken,newStartPageToken,"
+    f"changes(changeType,fileId,removed,time,file({CHANGE_FILE_FIELDS}))"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,6 +563,74 @@ class GDriveTreeClient:
             data=json.dumps(payload, ensure_ascii=False),
             headers={"Content-Type": "application/json; charset=UTF-8"},
             stop_event=stop_event,
+        )
+
+    def list_changes(
+        self,
+        *,
+        page_token: str,
+        page_size: int = 1000,
+        max_pages: int = 20,
+        stop_event: Optional[Any] = None,
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        """
+        拉取变更日志分页。
+
+        :param page_token: ``getStartPageToken`` 或上次的 ``newStartPageToken``
+        :param page_size: 每页条数，最大 1000
+        :param max_pages: 最大页数保护
+        :param stop_event: 可选中止事件
+        :return: ``(changes, newStartPageToken)``
+        :raises GDriveTreeChangesTruncated: 分页超限或响应结构不完整，需回退全量
+        :raises GDriveTreeError: 游标为空
+        """
+        token = str(page_token or "").strip()
+        if not token:
+            raise GDriveTreeError("changes.list 缺少 pageToken")
+        size = max(1, min(1000, int(page_size or 1000)))
+        pages = max(1, int(max_pages or 1))
+        changes: List[Dict[str, Any]] = []
+        seen_tokens: set[str] = set()
+        for _ in range(pages):
+            if stop_event is not None and stop_event.is_set():
+                raise GDriveTreeCancelled("拉取变更已被主动中止")
+            params: Dict[str, Any] = {
+                "pageToken": token,
+                "pageSize": size,
+                "includeRemoved": "true",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+                "spaces": "drive",
+                "fields": CHANGE_LIST_FIELDS,
+            }
+            data = self._json(
+                self._request(
+                    "GET",
+                    f"{DRIVE_API}/changes",
+                    params=params,
+                    stop_event=stop_event,
+                )
+            )
+            for item in data.get("changes") or []:
+                if isinstance(item, dict):
+                    changes.append(item)
+            next_token = str(data.get("nextPageToken") or "")
+            if next_token:
+                if next_token in seen_tokens:
+                    raise GDriveTreeChangesTruncated(
+                        "changes.list 分页令牌重复，已中止"
+                    )
+                seen_tokens.add(next_token)
+                token = next_token
+                continue
+            new_start = str(data.get("newStartPageToken") or "")
+            if not new_start:
+                raise GDriveTreeChangesTruncated(
+                    "changes.list 未返回 newStartPageToken"
+                )
+            return changes, new_start
+        raise GDriveTreeChangesTruncated(
+            f"changes.list 超过 {pages} 页，已中止；请缩小范围或提高上限"
         )
 
     def close(self) -> None:

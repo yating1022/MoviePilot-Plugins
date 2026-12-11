@@ -26,13 +26,31 @@ from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
 from .archive_source import ArchiveRecord, ArchiveSource
+from .changes_ingest import (
+    change_file,
+    empty_cursor,
+    is_change_removal,
+    merge_cursor,
+    node_from_file,
+    parent_ids,
+    parse_cursor,
+    resolve_cursor,
+    rewrite_subtree_path,
+    subtree_prefix,
+)
 from .errors import (
     GDriveTreeAuthError,
     GDriveTreeCancelled,
+    GDriveTreeChangesTruncated,
     GDriveTreeError,
     GDriveTreePartialError,
 )
 from .gdrive_tree_client import FILE_FIELDS, GDriveTreeClient, RootInfo
+from .kafka_consumer import (
+    ConsumerRuntime,
+    KafkaSettings,
+    normalize_settings as normalize_kafka_settings,
+)
 from .name_match import candidate_names, match_child
 from .tree_builder import (
     FOLDER_MIME,
@@ -80,8 +98,14 @@ DEFAULT_ARCHIVE_INTERVAL_MINUTES = 5
 DEFAULT_WEBHOOK_EXPIRATION_HOURS = 24
 DEFAULT_WEBHOOK_RENEW_BEFORE_MINUTES = 60
 DEFAULT_WEBHOOK_CHECK_INTERVAL_MINUTES = 5
+KAFKA_STATUS_KEY = "kafka_status"
+CHANGES_CURSOR_KEY = "changes_cursor"
 ARCHIVE_MAX_RETRIES = 3
 ARCHIVE_SCAN_LIMIT = 50
+
+
+class _ChangesFallbackRequired(Exception):
+    """增量变更无法安全应用，需要回退全量刷新。"""
 
 
 def _load_system_storages() -> List[Any]:
@@ -337,7 +361,7 @@ class GDriveTree(_PluginBase):
         "复用 Google Drive 存储插件的授权配置，一次性拉取文件元数据并在本地建树，"
         "把指定根目录的目录树持久化到插件自有数据库，支持手动和定时刷新。"
     )
-    plugin_version = "1.2.9"
+    plugin_version = "1.3.0"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "gdrivetree_"
@@ -366,6 +390,9 @@ class GDriveTree(_PluginBase):
         self._webhook_lock = threading.Lock()
         self._webhook_thread: Optional[threading.Thread] = None
         self._webhook_stop_event: Optional[threading.Event] = None
+        self._kafka_enabled = False
+        self._kafka_settings: KafkaSettings = normalize_kafka_settings({})
+        self._kafka_runtime: Optional[ConsumerRuntime] = None
         self._page = 1
         self._stop_event = threading.Event()
         self._refresh_lock = threading.Lock()
@@ -380,6 +407,9 @@ class GDriveTree(_PluginBase):
     def init_plugin(self, config: dict = None) -> None:
         """读取配置并重置运行时状态，可重复调用。"""
         self.stop_service()
+        # stop_service 会 set 上一次的停止事件；重新初始化时必须换新事件，
+        # 否则 Kafka 增量同步会把「已停止」误判为取消而永远无法拉取变更。
+        self._stop_event = threading.Event()
         cfg = self._normalize_config(config or {})
         self._config = cfg
         self._enabled = bool(cfg["enabled"])
@@ -397,6 +427,8 @@ class GDriveTree(_PluginBase):
         self._strm_plugin_id = cfg["strm_plugin_id"]
         self._webhook_enabled = bool(cfg["webhook_enabled"])
         self._webhook_settings = normalize_settings(cfg)
+        self._kafka_enabled = bool(cfg["kafka_enabled"])
+        self._kafka_settings = normalize_kafka_settings(cfg)
         self._page = 1
         self._thread = None
         self._archive_thread = None
@@ -417,6 +449,12 @@ class GDriveTree(_PluginBase):
                     f"（有效期={self._webhook_settings.expiration_seconds // 3600}h，"
                     f"提前={self._webhook_settings.renew_before_seconds // 60}min）"
                 )
+            if self._kafka_enabled:
+                logger.info(
+                    "【GDriveTree】Kafka 消费：开启"
+                    f"（topic={self._kafka_settings.topic or '-'}，"
+                    f"group={self._kafka_settings.group_id}）"
+                )
         else:
             logger.debug("【GDriveTree】插件未启用")
         try:
@@ -427,6 +465,11 @@ class GDriveTree(_PluginBase):
                 self._start_webhook_task("teardown")
         except Exception:
             logger.debug("【GDriveTree】启动 webhook 维护线程失败", exc_info=True)
+        try:
+            if self._enabled and self._kafka_enabled:
+                self._start_kafka_runtime()
+        except Exception:
+            logger.debug("【GDriveTree】启动 Kafka 消费失败", exc_info=True)
 
     def get_state(self) -> bool:
         """返回插件启用状态。"""
@@ -438,8 +481,15 @@ class GDriveTree(_PluginBase):
         return []
 
     def stop_service(self) -> None:
-        """中止刷新与 webhook 线程并等待其退出，可重复调用。"""
+        """中止刷新、webhook 与 Kafka 线程并等待其退出，可重复调用。"""
         self._stop_event.set()
+        runtime = self._kafka_runtime
+        self._kafka_runtime = None
+        if runtime is not None:
+            try:
+                runtime.stop()
+            except Exception:
+                logger.debug("【GDriveTree】停止 Kafka 消费失败", exc_info=True)
         webhook_event = self._webhook_stop_event
         if webhook_event is not None:
             webhook_event.set()
@@ -477,6 +527,7 @@ class GDriveTree(_PluginBase):
             cfg.get("source_plugin_id") or DEFAULT_SOURCE_PLUGIN
         ).strip() or DEFAULT_SOURCE_PLUGIN
         webhook = normalize_settings(cfg)
+        kafka = normalize_kafka_settings(cfg)
         return {
             "enabled": bool(cfg.get("enabled")),
             "source_plugin_id": source_plugin_id,
@@ -508,6 +559,20 @@ class GDriveTree(_PluginBase):
             "webhook_expiration_hours": webhook.expiration_seconds // 3600,
             "webhook_renew_before_minutes": webhook.renew_before_seconds // 60,
             "webhook_check_interval_minutes": webhook.check_interval_seconds // 60,
+            "kafka_enabled": kafka.enabled,
+            "kafka_brokers": ",".join(kafka.brokers),
+            "kafka_topic": kafka.topic,
+            "kafka_group_id": kafka.group_id,
+            "kafka_client_id": kafka.client_id,
+            "kafka_security_protocol": kafka.security_protocol,
+            "kafka_sasl_mechanism": kafka.sasl_mechanism,
+            "kafka_username": kafka.sasl_username,
+            "kafka_password": kafka.sasl_password,
+            "kafka_extra_channel_ids": ",".join(kafka.extra_channel_ids),
+            "kafka_debounce_ms": kafka.debounce_ms,
+            "kafka_poll_timeout_ms": kafka.poll_timeout_ms,
+            "kafka_max_changes_pages": kafka.max_changes_pages,
+            "kafka_max_changes": kafka.max_changes,
         }
 
     def get_form(self) -> Tuple[Optional[List[dict]], Dict[str, Any]]:
@@ -823,6 +888,209 @@ class GDriveTree(_PluginBase):
                             },
                         ],
                     },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 2},
+                                "content": [{
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "kafka_enabled",
+                                        "label": "消费 Kafka 变更通知",
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 5},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "kafka_brokers",
+                                        "label": "Kafka Brokers",
+                                        "placeholder": "kafka:9092",
+                                        "hint": "逗号分隔，例如 kafka1:9092,kafka2:9092",
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 5},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "kafka_topic",
+                                        "label": "Topic",
+                                        "hint": "中转站输出变更通知的 topic",
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "kafka_group_id",
+                                        "label": "消费组",
+                                        "placeholder": "gdrivetree",
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "kafka_client_id",
+                                        "label": "客户端 ID",
+                                        "placeholder": "gdrivetree",
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "kafka_extra_channel_ids",
+                                        "label": "额外接受的 Channel ID",
+                                        "hint": "逗号分隔；用于手动注册的渠道，默认按 webhook 渠道 ID 匹配",
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VSelect",
+                                    "props": {
+                                        "model": "kafka_security_protocol",
+                                        "label": "安全协议",
+                                        "items": [
+                                            {"title": "PLAINTEXT", "value": "PLAINTEXT"},
+                                            {"title": "SSL", "value": "SSL"},
+                                            {"title": "SASL_PLAINTEXT", "value": "SASL_PLAINTEXT"},
+                                            {"title": "SASL_SSL", "value": "SASL_SSL"},
+                                        ],
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "kafka_sasl_mechanism",
+                                        "label": "SASL Mechanism",
+                                        "placeholder": "PLAIN / SCRAM-SHA-256",
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "kafka_username",
+                                        "label": "SASL 用户名",
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "kafka_password",
+                                        "label": "SASL 密码",
+                                        "type": "password",
+                                    },
+                                }],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "kafka_debounce_ms",
+                                        "label": "合并窗口（毫秒）",
+                                        "type": "number",
+                                        "min": 100,
+                                        "max": 5000,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "kafka_poll_timeout_ms",
+                                        "label": "Poll 超时（毫秒）",
+                                        "type": "number",
+                                        "min": 100,
+                                        "max": 5000,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "kafka_max_changes_pages",
+                                        "label": "变更最大页数",
+                                        "type": "number",
+                                        "min": 1,
+                                        "max": 200,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "kafka_max_changes",
+                                        "label": "单次最大变更数",
+                                        "type": "number",
+                                        "min": 100,
+                                        "max": 100000,
+                                    },
+                                }],
+                            },
+                        ],
+                    },
                 ],
             }
         ], {
@@ -845,6 +1113,20 @@ class GDriveTree(_PluginBase):
             "webhook_expiration_hours": DEFAULT_WEBHOOK_EXPIRATION_HOURS,
             "webhook_renew_before_minutes": DEFAULT_WEBHOOK_RENEW_BEFORE_MINUTES,
             "webhook_check_interval_minutes": DEFAULT_WEBHOOK_CHECK_INTERVAL_MINUTES,
+            "kafka_enabled": False,
+            "kafka_brokers": "",
+            "kafka_topic": "",
+            "kafka_group_id": "gdrivetree",
+            "kafka_client_id": "gdrivetree",
+            "kafka_security_protocol": "PLAINTEXT",
+            "kafka_sasl_mechanism": "",
+            "kafka_username": "",
+            "kafka_password": "",
+            "kafka_extra_channel_ids": "",
+            "kafka_debounce_ms": 500,
+            "kafka_poll_timeout_ms": 1000,
+            "kafka_max_changes_pages": 20,
+            "kafka_max_changes": 20000,
         }
 
     # ------------------------------------------------------------------
@@ -882,6 +1164,14 @@ class GDriveTree(_PluginBase):
                 "kwargs": {
                     "seconds": max(60, self._webhook_settings.check_interval_seconds)
                 },
+            })
+        if self._kafka_enabled:
+            services.append({
+                "id": "GDriveTreeKafka",
+                "name": "Google Drive 目录树（Kafka 消费守护）",
+                "trigger": "interval",
+                "func": self.kafka_from_scheduler,
+                "kwargs": {"seconds": 60},
             })
         return services
 
@@ -1023,6 +1313,7 @@ class GDriveTree(_PluginBase):
                 now_ms=now_ms,
                 fallback_expiration_ms=now_ms + settings.expiration_seconds * 1000,
                 created_at=str(state.get("created_at") or ""),
+                previous_channel_id=str(state.get("channel_id") or ""),
             )
             if not has_channel(new_state):
                 raise GDriveTreeError("Google 返回的 webhook 渠道信息不完整")
@@ -1106,6 +1397,571 @@ class GDriveTree(_PluginBase):
             logger.debug("【GDriveTree】清理 Webhook 状态失败", exc_info=True)
 
     # ------------------------------------------------------------------
+    # Kafka 消费
+    # ------------------------------------------------------------------
+    def kafka_from_scheduler(self) -> None:
+        """调度器入口：守护消费者线程，异常退出后自动重启。"""
+        if not self._enabled or not self._kafka_enabled:
+            return
+        runtime = self._kafka_runtime
+        if runtime is not None and runtime.is_alive():
+            return
+        try:
+            self._start_kafka_runtime()
+        except Exception:
+            logger.exception("【GDriveTree】启动 Kafka 消费失败")
+
+    def _start_kafka_runtime(self) -> bool:
+        """按当前配置启动 Kafka 消费者。"""
+        if not self._enabled or not self._kafka_enabled:
+            return False
+        runtime = self._kafka_runtime
+        if runtime is not None and runtime.is_alive():
+            return False
+        settings = self._kafka_settings
+        problem = settings.validation_error()
+        if problem:
+            self._save_kafka_status({
+                "connected": False,
+                "backend": "",
+                "last_message_at": "",
+                "last_trigger_at": "",
+                "processed": 0,
+                "skipped": 0,
+                "last_error": problem,
+            })
+            return False
+        runtime = ConsumerRuntime(
+            settings,
+            self._on_kafka_change,
+            channel_ids_provider=self._accepted_kafka_channel_ids,
+            token_provider=lambda: self._webhook_settings.token,
+            on_status=self._save_kafka_status,
+        )
+        self._kafka_runtime = runtime
+        started = runtime.start()
+        logger.info(
+            "【GDriveTree】Kafka 消费线程已启动："
+            f"topic={settings.topic}，group={settings.group_id}"
+        )
+        return started
+
+    def _accepted_kafka_channel_ids(self) -> List[str]:
+        """返回当前认可的通知渠道 ID（含续期重叠与额外配置）。"""
+        ids: List[str] = []
+        state = self._load_webhook_state()
+        for key in ("channel_id", "previous_channel_id"):
+            value = str(state.get(key) or "").strip()
+            if value and value not in ids:
+                ids.append(value)
+        for value in self._kafka_settings.extra_channel_ids:
+            if value and value not in ids:
+                ids.append(value)
+        return ids
+
+    def _save_kafka_status(self, status: Dict[str, Any]) -> None:
+        """持久化消费者状态供页面与 API 展示。"""
+        payload = dict(status or {})
+        payload["time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            self.save_data(KAFKA_STATUS_KEY, payload)
+        except Exception:
+            logger.debug("【GDriveTree】保存 Kafka 状态失败", exc_info=True)
+
+    def _on_kafka_change(self, notification: Dict[str, Any]) -> bool:
+        """Kafka 通知回调：交给增量入树。"""
+        return self._run_changes_ingest(notification)
+
+    def api_kafka_status(self) -> Dict[str, Any]:
+        """返回 Kafka 消费状态，不暴露密码。"""
+        runtime = self._kafka_runtime
+        if runtime is not None:
+            data = runtime.snapshot()
+        else:
+            raw = self.get_data(KAFKA_STATUS_KEY)
+            data = dict(raw) if isinstance(raw, dict) else {}
+        settings = self._kafka_settings
+        data.update({
+            "enabled": bool(self._kafka_enabled),
+            "brokers": list(settings.brokers),
+            "topic": settings.topic,
+            "group_id": settings.group_id,
+            "client_id": settings.client_id,
+            "security_protocol": settings.security_protocol,
+            "extra_channel_ids": list(settings.extra_channel_ids),
+            "channel_ids": self._accepted_kafka_channel_ids(),
+            "config_error": settings.validation_error(),
+        })
+        return {
+            "success": True,
+            "message": "Kafka 状态已刷新",
+            "data": data,
+        }
+
+    # ------------------------------------------------------------------
+    # 增量入树
+    # ------------------------------------------------------------------
+    def _load_changes_cursor(self) -> Dict[str, Any]:
+        """读取增量游标。"""
+        try:
+            return parse_cursor(self.get_data(CHANGES_CURSOR_KEY))
+        except Exception:
+            logger.debug("【GDriveTree】读取增量游标失败", exc_info=True)
+            return empty_cursor()
+
+    def _save_changes_cursor(self, cursor: Dict[str, Any]) -> None:
+        """持久化增量游标。"""
+        try:
+            self.save_data(CHANGES_CURSOR_KEY, dict(cursor))
+        except Exception:
+            logger.debug("【GDriveTree】保存增量游标失败", exc_info=True)
+
+    def _run_changes_ingest(self, notification: Dict[str, Any]) -> bool:
+        """
+        按通知拉取 changes.list 并增量写树。
+
+        :param notification: Kafka 通知
+        :return: True 成功；False 需要重试
+        """
+        if not self._enabled:
+            return False
+        if not self._refresh_lock.acquire(blocking=False):
+            logger.info("【GDriveTree】全量刷新进行中，增量同步稍后重试")
+            return False
+        # 刷新线程可能在两次增量之间替换实例事件；本次同步固定使用同一个
+        # 事件，避免中途被替换后丢失取消信号。
+        stop_event = self._stop_event
+        cursor = self._load_changes_cursor()
+        client: Optional[GDriveTreeClient] = None
+        fallback_reason = ""
+        try:
+            source = self._read_source_config()
+            client = GDriveTreeClient(
+                client_id=source["client_id"],
+                client_secret=source["client_secret"],
+                refresh_token=source["refresh_token"],
+            )
+            token = resolve_cursor(
+                cursor, self._load_webhook_state(), notification,
+            )
+            if not token:
+                logger.warning(
+                    "【GDriveTree】增量同步缺少游标，已重新获取；"
+                    "之前的变更可能遗漏"
+                )
+                token = client.get_start_page_token(
+                    stop_event=stop_event,
+                )
+            settings = self._kafka_settings
+            changes, new_token = client.list_changes(
+                page_token=token,
+                page_size=1000,
+                max_pages=settings.max_changes_pages,
+                stop_event=stop_event,
+            )
+            if len(changes) > settings.max_changes:
+                raise _ChangesFallbackRequired(
+                    f"单次变更数 {len(changes)} 超过上限 {settings.max_changes}"
+                )
+            meta = self._load_meta()
+            root_id = str(meta.get("root_file_id") or "")
+            if not root_id:
+                raise _ChangesFallbackRequired("目录树尚无根节点")
+            root_path = normalize_root_path(
+                meta.get("root_path") or source.get("root_path") or "/"
+            )
+            added, updated, removed = self._apply_changes(
+                client, changes, root_id, root_path,
+            )
+            self._recount_meta()
+            self._save_changes_cursor(merge_cursor(
+                cursor,
+                page_token=new_token,
+                change_count=len(changes),
+                error="",
+            ))
+            change_set = change_from_nodes(
+                "changes", added=added, updated=updated, removed=removed,
+            )
+            if change_set.full or change_set.node_count:
+                self._publish_tree_change(change_set)
+            logger.info(
+                f"【GDriveTree】增量入树完成：变更={len(changes)}，"
+                f"新增={len(added)}，更新={len(updated)}，删除={len(removed)}"
+            )
+            return True
+        except GDriveTreeCancelled:
+            logger.info("【GDriveTree】增量同步已中止")
+            return False
+        except _ChangesFallbackRequired as err:
+            fallback_reason = str(err)
+            self._save_changes_cursor(merge_cursor(cursor, error=fallback_reason))
+            logger.warning(f"【GDriveTree】增量同步回退全量刷新：{fallback_reason}")
+            return False
+        except GDriveTreeChangesTruncated as err:
+            # 分页超限/分页结构异常无法安全应用半批，回退全量刷新重建游标。
+            fallback_reason = str(err)
+            self._save_changes_cursor(merge_cursor(cursor, error=fallback_reason))
+            logger.warning(f"【GDriveTree】增量同步回退全量刷新：{fallback_reason}")
+            return False
+        except GDriveTreeError as err:
+            status = int(getattr(err, "status_code", 0) or 0)
+            if status in (400, 404, 410):
+                fallback_reason = f"changes.list HTTP {status}：{err}"
+                self._save_changes_cursor(
+                    merge_cursor(cursor, error=fallback_reason)
+                )
+                logger.warning(
+                    f"【GDriveTree】增量游标无效，回退全量刷新：{err}"
+                )
+                return False
+            self._save_changes_cursor(merge_cursor(cursor, error=str(err)))
+            logger.warning(f"【GDriveTree】增量同步失败：{err}")
+            return False
+        except Exception as err:
+            logger.exception("【GDriveTree】增量同步出现未预期错误")
+            self._save_changes_cursor(merge_cursor(cursor, error=str(err)))
+            return False
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+            try:
+                self._refresh_lock.release()
+            except RuntimeError:
+                pass
+            if fallback_reason and not stop_event.is_set():
+                try:
+                    self.start_refresh()
+                except Exception:
+                    logger.exception("【GDriveTree】启动回退全量刷新失败")
+
+    def _apply_changes(
+        self,
+        client: GDriveTreeClient,
+        changes: List[Dict[str, Any]],
+        root_id: str,
+        root_path: str,
+    ) -> Tuple[List[TreeNodeData], List[TreeNodeData], List[Tuple[str, str]]]:
+        """在单事务内应用一批变更。"""
+        added: List[TreeNodeData] = []
+        updated: List[TreeNodeData] = []
+        removed: List[Tuple[str, str]] = []
+        now = datetime.now()
+        with self._session() as session:
+            for change in changes:
+                if not isinstance(change, dict):
+                    continue
+                if str(change.get("changeType") or "") != "file":
+                    continue
+                file_id = str(change.get("fileId") or "").strip()
+                if bool(change.get("removed")):
+                    if file_id:
+                        self._remove_change_node(session, file_id, removed)
+                    continue
+                raw = change_file(change)
+                if not isinstance(raw, dict):
+                    continue
+                node_id = str(raw.get("id") or file_id).strip()
+                if not node_id:
+                    continue
+                if is_change_removal(change, include_trashed=self._include_trashed):
+                    self._remove_change_node(session, node_id, removed)
+                    continue
+                if node_id == root_id:
+                    raise _ChangesFallbackRequired("根节点自身发生变化")
+                if str(raw.get("mimeType") or "") == SHORTCUT_MIME:
+                    raise _ChangesFallbackRequired("快捷方式变更需要全量刷新")
+                resolved = self._resolve_change_parent(
+                    session, client, raw, root_id, root_path, now,
+                    added, updated,
+                )
+                if resolved is None:
+                    # 不在当前目录树根范围内；若节点曾在本树中，说明已被移出根范围。
+                    if self._find_change_row(session, node_id) is not None:
+                        self._remove_change_node(session, node_id, removed)
+                    continue
+                parent_path, parent_id, parent_depth = resolved
+                node = node_from_file(
+                    raw,
+                    parent_path=parent_path,
+                    parent_id=parent_id,
+                    depth=parent_depth + 1,
+                )
+                if node is None:
+                    continue
+                self._upsert_change_node(
+                    session, node, now, added, updated,
+                )
+            session.commit()
+        return (
+            self._dedupe_nodes(added),
+            self._dedupe_nodes(updated),
+            removed,
+        )
+
+    def _resolve_change_parent(
+        self,
+        session: Any,
+        client: GDriveTreeClient,
+        raw: Dict[str, Any],
+        root_id: str,
+        root_path: str,
+        now: datetime,
+        added: List[TreeNodeData],
+        updated: List[TreeNodeData],
+    ) -> Optional[Tuple[str, str, int]]:
+        """解析变更文件的父路径；不在根范围内时返回 None。"""
+        parents = parent_ids(raw)
+        if not parents:
+            return None
+        for parent_id in parents:
+            if parent_id == root_id:
+                return root_path, root_id, 0
+            row = self._find_change_row(session, parent_id)
+            if row is not None:
+                return row.path, row.file_id, int(row.depth or 0)
+        current = parents[0]
+        chain: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        base_id = ""
+        base_path = ""
+        base_depth = 0
+        reached = False
+        while current and current not in seen and len(chain) < 20:
+            if current == root_id:
+                base_id = root_id
+                base_path = root_path
+                base_depth = 0
+                reached = True
+                break
+            seen.add(current)
+            meta = client.get_file(
+                current,
+                fields="id,name,mimeType,parents,shortcutDetails",
+            )
+            if str(meta.get("mimeType") or "") == SHORTCUT_MIME:
+                raise _ChangesFallbackRequired("父链包含快捷方式")
+            chain.append(meta)
+            ancestors = parent_ids(meta)
+            if not ancestors:
+                # 到达 My Drive 顶层仍未连接根节点，说明不在树范围内
+                return None
+            for parent_id in ancestors:
+                if parent_id == root_id:
+                    base_id = root_id
+                    base_path = root_path
+                    base_depth = 0
+                    reached = True
+                    break
+                row = self._find_change_row(session, parent_id)
+                if row is not None:
+                    base_id = row.file_id
+                    base_path = row.path
+                    base_depth = int(row.depth or 0)
+                    reached = True
+                    break
+            if reached:
+                break
+            current = ancestors[0]
+        if not reached:
+            raise _ChangesFallbackRequired("父链超过 20 层或无法连接根节点")
+        parent_id = base_id
+        parent_path = base_path
+        depth = base_depth
+        for meta in reversed(chain):
+            node = node_from_file(
+                meta,
+                parent_path=parent_path,
+                parent_id=parent_id,
+                depth=depth + 1,
+            )
+            if node is None:
+                raise _ChangesFallbackRequired("父链元数据不完整")
+            self._upsert_change_node(session, node, now, added, updated)
+            parent_id = node.file_id
+            parent_path = node.path
+            depth = node.depth
+        return parent_path, parent_id, depth
+
+    @staticmethod
+    def _find_change_row(session: Any, file_id: str) -> Optional[TreeNode]:
+        """按 file_id 查节点。"""
+        return session.scalar(
+            select(TreeNode).where(TreeNode.file_id == file_id).limit(1)
+        )
+
+    def _upsert_change_node(
+        self,
+        session: Any,
+        node: TreeNodeData,
+        now: datetime,
+        added: List[TreeNodeData],
+        updated: List[TreeNodeData],
+    ) -> None:
+        """按 file_id 新增或更新节点；目录路径变化时重写后代。"""
+        row = self._find_change_row(session, node.file_id)
+        if row is None:
+            session.add(TreeNode(**self._node_values(node, now)))
+            added.append(node)
+            return
+        if not self._node_changed(row, node):
+            return
+        old_path = str(row.path or "")
+        old_depth = int(row.depth or 0)
+        values = self._node_values(node, now)
+        values.pop("created_at", None)
+        for key, value in values.items():
+            setattr(row, key, value)
+        updated.append(node)
+        if node.is_dir and old_path and old_path != node.path:
+            self._rewrite_descendants(
+                session,
+                old_path,
+                node.path,
+                int(node.depth or 0) - old_depth,
+                updated,
+            )
+
+    def _rewrite_descendants(
+        self,
+        session: Any,
+        old_path: str,
+        new_path: str,
+        depth_delta: int,
+        updated: List[TreeNodeData],
+    ) -> None:
+        """目录移动/重命名后重写后代路径与深度。"""
+        old_prefix = subtree_prefix(old_path)
+        new_prefix = subtree_prefix(new_path)
+        pattern = self._escape_like(old_prefix) + "%"
+        rows = list(session.scalars(
+            select(TreeNode).where(TreeNode.path.like(pattern, escape="\\"))
+        ))
+        change_time = datetime.now()
+        for row in rows:
+            rewritten = rewrite_subtree_path(
+                row.path,
+                old_prefix=old_prefix,
+                new_prefix=new_prefix,
+            )
+            if rewritten is None:
+                continue
+            row.path = rewritten
+            row.depth = max(0, int(row.depth or 0) + int(depth_delta))
+            row.updated_at = change_time
+            updated.append(self._row_to_node_data(row))
+
+    def _remove_change_node(
+        self,
+        session: Any,
+        file_id: str,
+        removed: List[Tuple[str, str]],
+    ) -> None:
+        """删除节点及其子树。"""
+        rows = self._collect_subtree(session, file_id)
+        if not rows:
+            return
+        ids = [int(row.id) for row in rows]
+        for row in rows:
+            removed.append((row.file_id, row.path))
+        for start in range(0, len(ids), 500):
+            session.execute(
+                delete(TreeNode).where(
+                    TreeNode.id.in_(ids[start: start + 500])
+                )
+            )
+
+    def _collect_subtree(self, session: Any, file_id: str) -> List[TreeNode]:
+        """按 parent_file_id 迭代收集子树。"""
+        root = self._find_change_row(session, file_id)
+        if root is None:
+            return []
+        rows = [root]
+        frontier = [file_id]
+        seen = {file_id}
+        while frontier:
+            children: List[TreeNode] = []
+            # 分批查询，避免超宽目录触发后端绑定变量上限。
+            for start in range(0, len(frontier), 500):
+                children.extend(session.scalars(
+                    select(TreeNode).where(
+                        TreeNode.parent_file_id.in_(
+                            frontier[start: start + 500]
+                        )
+                    )
+                ))
+            next_frontier: List[str] = []
+            for child in children:
+                if child.file_id in seen:
+                    continue
+                seen.add(child.file_id)
+                rows.append(child)
+                next_frontier.append(child.file_id)
+            frontier = next_frontier
+        return rows
+
+    @staticmethod
+    def _row_to_node_data(row: TreeNode) -> TreeNodeData:
+        """把数据库行转换为节点数据。"""
+        return TreeNodeData(
+            file_id=row.file_id,
+            parent_file_id=row.parent_file_id or "",
+            name=row.name,
+            mime_type=row.mime_type,
+            is_dir=bool(row.is_dir),
+            size=int(row.size or 0),
+            modified_time=float(row.modified_time or 0),
+            created_time=float(row.created_time or 0),
+            path=row.path,
+            depth=int(row.depth or 0),
+            md5=row.md5 or "",
+            trashed=bool(row.trashed),
+            shortcut_target_id=row.shortcut_target_id or "",
+        )
+
+    @staticmethod
+    def _dedupe_nodes(nodes: List[TreeNodeData]) -> List[TreeNodeData]:
+        """按 file_id 去重，后者覆盖前者。"""
+        result: Dict[str, TreeNodeData] = {}
+        for node in nodes:
+            result[node.file_id] = node
+        return list(result.values())
+
+    @staticmethod
+    def _escape_like(text: str) -> str:
+        """转义 SQL LIKE 通配符。"""
+        return (
+            str(text)
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+
+    def api_changes_status(self) -> Dict[str, Any]:
+        """返回增量同步状态，不暴露 pageToken 明文。"""
+        cursor = self._load_changes_cursor()
+        webhook_state = self._load_webhook_state()
+        return {
+            "success": True,
+            "message": "增量状态已刷新",
+            "data": {
+                "page_token_present": bool(cursor.get("page_token")),
+                "webhook_token_present": bool(
+                    webhook_state.get("page_token")
+                ),
+                "updated_at": cursor.get("updated_at") or "",
+                "last_sync_at": cursor.get("last_sync_at") or "",
+                "last_change_count": int(
+                    cursor.get("last_change_count") or 0
+                ),
+                "last_error": cursor.get("last_error") or "",
+            },
+        }
+
+    # ------------------------------------------------------------------
     # 刷新编排
     # ------------------------------------------------------------------
     def start_refresh(self) -> bool:
@@ -1148,6 +2004,7 @@ class GDriveTree(_PluginBase):
     def _run_refresh(self, stop_event: threading.Event, lock: threading.Lock) -> None:
         """刷新线程主体；成功替换节点，失败保留旧数据。"""
         started = time.monotonic()
+        cursor_token = ""
         try:
             if stop_event.is_set():
                 raise GDriveTreeCancelled("刷新已中止")
@@ -1168,6 +2025,18 @@ class GDriveTree(_PluginBase):
                     f"【GDriveTree】根解析：id={root.file_id} name={root.name} "
                     f"corpora={root.corpora} drive={root.drive_id or '-'}"
                 )
+                if self._kafka_enabled and not stop_event.is_set():
+                    try:
+                        # 先取游标再全量拉取：快照期间发生的变更会由下一次
+                        # changes.list 覆盖，重复应用由 upsert 幂等兜底。
+                        cursor_token = client.get_start_page_token(
+                            stop_event=stop_event,
+                        )
+                    except Exception:
+                        logger.debug(
+                            "【GDriveTree】全量刷新前获取增量游标失败",
+                            exc_info=True,
+                        )
                 files, pages = client.list_all(
                     corpora=root.corpora,
                     drive_id=root.drive_id,
@@ -1194,6 +2063,12 @@ class GDriveTree(_PluginBase):
                 raise GDriveTreeCancelled("刷新已中止")
             duration = time.monotonic() - started
             self._save_snapshot(nodes, stats, root, source, pages, duration)
+            if cursor_token:
+                self._save_changes_cursor(merge_cursor(
+                    self._load_changes_cursor(),
+                    page_token=cursor_token,
+                    error="",
+                ))
             logger.info(
                 f"【GDriveTree】刷新完成：节点={stats.node_count}，目录="
                 f"{stats.dir_count}，文件={stats.file_count}，拉取元数据="
@@ -2516,6 +3391,20 @@ class GDriveTree(_PluginBase):
                 "auth": "bear",
                 "summary": "立即重建 Webhook 渠道",
             },
+            {
+                "path": "/kafka/status",
+                "endpoint": self.api_kafka_status,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "Kafka 消费状态",
+            },
+            {
+                "path": "/changes/status",
+                "endpoint": self.api_changes_status,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "增量同步状态",
+            },
         ]
 
     def api_refresh(self) -> Dict[str, Any]:
@@ -2783,6 +3672,51 @@ class GDriveTree(_PluginBase):
             else:
                 contents.append(self._alert(
                     "warning", "Webhook：尚未建立订阅。",
+                ))
+
+        if self._kafka_enabled:
+            runtime = self._kafka_runtime
+            if runtime is not None:
+                kafka_status = runtime.snapshot()
+            else:
+                raw_status = self.get_data(KAFKA_STATUS_KEY)
+                kafka_status = (
+                    raw_status if isinstance(raw_status, dict) else {}
+                )
+            if kafka_status.get("last_error"):
+                contents.append(self._alert(
+                    "warning",
+                    "Kafka："
+                    f"{kafka_status.get('last_error')}；"
+                    f"已处理 {kafka_status.get('processed', 0)}，"
+                    f"跳过 {kafka_status.get('skipped', 0)}。",
+                ))
+            else:
+                contents.append(self._alert(
+                    "info",
+                    "Kafka："
+                    f"{'已连接' if kafka_status.get('connected') else '未连接'}；"
+                    f"后端 {kafka_status.get('backend') or '-'}；"
+                    f"已处理 {kafka_status.get('processed', 0)}，"
+                    f"跳过 {kafka_status.get('skipped', 0)}；"
+                    f"最近触发 {kafka_status.get('last_trigger_at') or '-'}。",
+                ))
+            cursor = self._load_changes_cursor()
+            if cursor.get("last_error"):
+                contents.append(self._alert(
+                    "warning",
+                    f"增量同步：{cursor.get('last_error')}",
+                ))
+            elif cursor.get("page_token"):
+                contents.append(self._alert(
+                    "info",
+                    "增量同步：游标已保存；"
+                    f"最近同步 {cursor.get('last_sync_at') or '-'}；"
+                    f"最近变更 {int(cursor.get('last_change_count') or 0)} 条。",
+                ))
+            else:
+                contents.append(self._alert(
+                    "warning", "增量同步：尚未建立游标。",
                 ))
 
         if meta.get("root_file_id"):

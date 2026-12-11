@@ -53,6 +53,18 @@
 | 渠道有效期（小时） | 24 | 1–168；Google 上限 7 天 |
 | 提前续期（分钟） | 60 | 5–1440，且不超过有效期一半 |
 | 检查周期（分钟） | 5 | 1–60；只在临期时真正调用 Google |
+| 消费 Kafka 变更通知 | 关 | 消费中转站输出的 Google Drive 变更消息 |
+| Kafka Brokers | 空 | 逗号分隔，例如 `kafka:9092` |
+| Topic | 空 | 中转站输出变更通知的 topic |
+| 消费组 | `gdrivetree` | Kafka group.id |
+| 客户端 ID | `gdrivetree` | Kafka client.id |
+| 额外接受的 Channel ID | 空 | 逗号分隔；兼容手动注册的渠道 |
+| 安全协议 | `PLAINTEXT` | PLAINTEXT / SSL / SASL_PLAINTEXT / SASL_SSL |
+| SASL Mechanism / 用户名 / 密码 | 空 | SASL 模式必填，密码不写日志 |
+| 合并窗口（毫秒） | 500 | 突发消息合并为一次增量同步 |
+| Poll 超时（毫秒） | 1000 | Kafka 单次轮询超时 |
+| 变更最大页数 | 20 | `changes.list` 分页上限，超限回退全量 |
+| 单次最大变更数 | 20000 | 超限回退全量刷新 |
 
 ## 抓取原理与限制
 
@@ -88,6 +100,8 @@
 | `/archive/status` | 无 | 归档增量处理状态 |
 | `/webhook/status` | 无 | Webhook 渠道状态、到期时间与最近错误 |
 | `/webhook/resubscribe` | 无 | 立即重建 Webhook 渠道 |
+| `/kafka/status` | 无 | Kafka 连接、后端、处理/跳过计数与最近错误 |
+| `/changes/status` | 无 | 增量游标、最近同步、变更数与错误 |
 
 所有接口返回恰好三键 `{success, message, data}`。
 
@@ -103,6 +117,22 @@
 - 通知不包含文件 ID / 文件名，只表示「有变化」；后续消费者需用 `changes.list` 拉取明细。
 - `pageToken` 只在首次订阅时获取并保存在插件数据 `webhook_state` 中，续期不会覆盖。
 - 中转站 URL 必须是公网 HTTPS 且证书有效；内网 / NAS 无公网入口时不要启用。
+
+## Kafka 变更消费
+
+开启后，插件作为 Kafka 消费者接收中转站输出的变更通知，再调用 `changes.list` 拉取明细：
+
+```text
+Google 变更 → 中转站 → Kafka 消息 → 插件消费者
+  → changes.list(pageToken) → 增量写 tree_node → 推进 changes_cursor → tree.changed
+```
+
+- Kafka 客户端优先 `confluent-kafka`，缺失时回退 `kafka-python`；都缺失时状态 API 报错，不影响其他功能。
+- 消息只表示「有变化」，不包含文件信息；插件按 `channel_id` / `channel_token` 过滤，`sync` 消息不触发。
+- 幂等键为 `channel_id + message_number`；短窗口内的多条消息合并为一次同步。
+- 增量游标独立于 `webhook_state.page_token`，失败不前进；游标失效、分页/变更超限、父链不可达或快捷方式变化时回退全量刷新。
+- 同步成功后发送 `tree.changed`，载荷与全量刷新一致。
+- 删除目录会清理子树；目录移动/重命名会增量重算后代路径。
 
 ## STRM 事件通知
 
@@ -137,5 +167,5 @@
 ## 说明
 
 - 本插件只读 Google Drive，不修改任何文件。
-- 第一版为全量重建，不做增量 diff。
+- 全量刷新仍保留为兜底；开启 Kafka 后，变更可按通知增量入树。
 - 不下载文件内容；仅保存元数据。

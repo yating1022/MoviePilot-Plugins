@@ -30,6 +30,10 @@ class GDriveTreeCancelled(GDriveTreeError):
     """刷新被插件停用/重载主动中止。"""
 
 
+class GDriveTreeChangesTruncated(GDriveTreeError):
+    """变更日志分页超限或结构不完整，需要回退全量刷新。"""
+
+
 class GDriveTreeBuildError(GDriveTreeError):
     """文件元数据无法构建为合法的目录树。"""
 

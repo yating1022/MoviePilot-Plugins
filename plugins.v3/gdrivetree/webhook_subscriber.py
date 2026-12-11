@@ -22,6 +22,7 @@ STATE_KEY = "webhook_state"
 
 STATE_FIELDS = (
     "channel_id",
+    "previous_channel_id",
     "resource_id",
     "resource_uri",
     "expiration_ms",
@@ -152,6 +153,7 @@ def empty_state() -> Dict[str, Any]:
     """返回空的状态字典。"""
     return {
         "channel_id": "",
+        "previous_channel_id": "",
         "resource_id": "",
         "resource_uri": "",
         "expiration_ms": 0,
@@ -246,6 +248,7 @@ def build_state(
     now_ms: int,
     fallback_expiration_ms: int = 0,
     created_at: str = "",
+    previous_channel_id: str = "",
 ) -> Dict[str, Any]:
     """
     把 ``changes.watch`` 响应转换为持久化状态。
@@ -256,6 +259,7 @@ def build_state(
     :param now_ms: 当前毫秒时间戳
     :param fallback_expiration_ms: 响应缺少 expiration 时的兜底
     :param created_at: 首次订阅时间；续期时保留原值
+    :param previous_channel_id: 续期前的旧渠道 ID，供重叠期消息路由
     :return: 状态字典
     """
     expiration = _to_int(watch.get("expiration"), 0)
@@ -264,6 +268,7 @@ def build_state(
     now_text = _format_ms(now_ms)
     return {
         "channel_id": str(watch.get("id") or ""),
+        "previous_channel_id": str(previous_channel_id or ""),
         "resource_id": str(watch.get("resourceId") or ""),
         "resource_uri": str(watch.get("resourceUri") or ""),
         "expiration_ms": expiration,
