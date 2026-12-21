@@ -50,15 +50,15 @@
 
 ## Acceptance Criteria
 
-- [ ] 单集分组标题为 `某剧 (2023) 第 3 季 第5集 已生成 STRM`。
-- [ ] 连续多集分组标题为 `某剧 (2023) 第 3 季 第1-4集 已生成 STRM`。
-- [ ] 离散多集分组标题为 `某剧 (2023) 第 3 季 第1、3、6集 已生成 STRM`。
-- [ ] 混合分组标题按连续区间折叠，例如 `第1-2、4、6-8集`。
-- [ ] 同一集多版本文件去重，集号按升序展示。
-- [ ] 无可识别集号时标题保持 `{标题} 第 3 季 已生成 STRM`。
-- [ ] 无季度目录时标题保持 `{标题} (年份) 已生成 STRM`，不追加集数。
-- [ ] `pytest tests/v3/gdrivestrm/test_strm_notify.py tests/v3/gdrivestrm/test_gdrivestrm_runtime.py -q` 全绿。
-- [ ] 规范与 README 已同步更新。
+- [x] 单集分组标题为 `某剧 (2023) 第 3 季 第5集 已生成 STRM`。
+- [x] 连续多集分组标题为 `某剧 (2023) 第 3 季 第1-4集 已生成 STRM`。
+- [x] 离散多集分组标题为 `某剧 (2023) 第 3 季 第1、3、6集 已生成 STRM`。
+- [x] 混合分组标题按连续区间折叠，例如 `第1-2、4、6-8集`。
+- [x] 同一集多版本文件去重，集号按升序展示。
+- [x] 无可识别集号时标题保持 `{标题} 第 3 季 已生成 STRM`。
+- [x] 无季度目录时标题保持 `{标题} (年份) 已生成 STRM`，不追加集数。
+- [x] `pytest tests/v3/gdrivestrm/test_strm_notify.py tests/v3/gdrivestrm/test_gdrivestrm_runtime.py -q` 全绿。
+- [x] 规范与 README 已同步更新。
 
 ## Constraints
 
