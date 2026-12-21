@@ -117,6 +117,29 @@ def group_additions(additions: Iterable[StrmAddition]) -> List[StrmGroup]:
     return list(groups.values())
 
 
+def _parse_episode_name(name: str) -> Optional[Tuple[Optional[int], int]]:
+    """从文件名解析 (季号, 集号)；无法识别季号时返回 None，集号缺失时返回 None。"""
+    match = _EPISODE_IN_NAME.search(str(name or ""))
+    if not match:
+        return None
+    episode = match.group(2) or match.group(3) or match.group(4)
+    if not episode:
+        return None
+    season = int(match.group(1)) if match.group(1) else None
+    return season, int(episode)
+
+
+def _episode_numbers(paths: Iterable[str]) -> List[int]:
+    """提取并去重集号，按升序返回。"""
+    numbers: set = set()
+    for raw in paths:
+        name = PurePosixPath(str(raw or "").replace("\\", "/")).stem
+        parsed = _parse_episode_name(name)
+        if parsed is not None:
+            numbers.add(parsed[1])
+    return sorted(numbers)
+
+
 def episode_labels(paths: Iterable[str]) -> List[str]:
     """
     从文件名提取集数标签；无法识别时按顺序编号。
@@ -127,18 +150,15 @@ def episode_labels(paths: Iterable[str]) -> List[str]:
     labels: List[str] = []
     for index, raw in enumerate(paths, start=1):
         name = PurePosixPath(str(raw or "").replace("\\", "/")).stem
-        match = _EPISODE_IN_NAME.search(name)
-        if not match:
+        parsed = _parse_episode_name(name)
+        if parsed is None:
             labels.append(f"第{index}个文件")
             continue
-        season = match.group(1)
-        episode = match.group(2) or match.group(3) or match.group(4)
-        if season and episode:
-            labels.append(f"S{int(season):02d}E{int(episode):02d}")
-        elif episode:
-            labels.append(f"第{int(episode)}集")
+        season, episode = parsed
+        if season is not None:
+            labels.append(f"S{season:02d}E{episode:02d}")
         else:
-            labels.append(f"第{index}个文件")
+            labels.append(f"第{episode}集")
     # 去重但保留首次出现顺序
     seen: set = set()
     result: List[str] = []
@@ -148,6 +168,23 @@ def episode_labels(paths: Iterable[str]) -> List[str]:
         seen.add(label)
         result.append(label)
     return result
+
+
+def _format_episode_part(numbers: Iterable[int]) -> str:
+    """把升序集号列表转换为「第1-4集」「第1、3、6集」这类标题片段。"""
+    ordered = sorted(set(numbers))
+    if not ordered:
+        return ""
+    tokens: List[str] = []
+    start = previous = ordered[0]
+    for number in ordered[1:]:
+        if number == previous + 1:
+            previous = number
+            continue
+        tokens.append(f"{start}-{previous}" if start != previous else str(start))
+        start = previous = number
+    tokens.append(f"{start}-{previous}" if start != previous else str(start))
+    return "第" + "、".join(tokens) + "集"
 
 
 def _season_text(label: str) -> str:
@@ -188,7 +225,15 @@ def build_notification(
     if media and media.year:
         title_part = f"{title_part} ({media.year})"
     season_part = _season_text(group.season_label)
-    headline = f"{title_part} {season_part} 已生成 STRM".replace("  ", " ").strip()
+    headline_parts = [title_part, season_part]
+    if group.season_label:
+        episode_part = _format_episode_part(
+            _episode_numbers(item.source_path or item.rel_path for item in group.additions)
+        )
+        if episode_part:
+            headline_parts.append(episode_part)
+    headline_parts.append("已生成 STRM")
+    headline = " ".join(part for part in headline_parts if part).strip()
 
     count = file_count if file_count is not None else len(group.additions)
     labels = episode_labels(item.source_path or item.rel_path for item in group.additions)

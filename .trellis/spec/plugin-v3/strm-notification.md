@@ -46,6 +46,11 @@ GDriveStrm._notify_additions(outcome: SyncOutcome) -> None
   `ctype` 不要设置，避免宿主模板覆盖我们拼好的标题正文。
 - 海报与标题按目标路径查宿主整理历史（`transferhistory.dest`），
   `title / year / image / type` 直接取记录字段；查不到时退回目录名，通知仍然发出。
+- 单条卡片标题形如 `某剧 (2023) 第 3 季 第1-4集 已生成 STRM`：有季度目录且能从
+  文件名解析集号时，在季之后追加具体集数描述。集号复用集数解析规则，去重升序；
+  单集 `第5集`，连续区间 `第1-4集`，离散用顿号 `第1、3、6集`，混合时折叠
+  `第1-2、4、6-8集`。无季度目录或组内无可识别集号时保持原格式
+  `某剧 (2023) 第 3 季 已生成 STRM` / `某电影 (2023) 已生成 STRM`。
 - 单次同步最多发 `MAX_NOTIFY_GROUPS(10)` 条分组卡片；
   超出的分组合并成一条 `已批量生成 STRM` 汇总。
 - 单条卡片最多列 `MAX_EPISODES_PER_MESSAGE(12)` 个集数，超出追加 `等 N 个`。
@@ -69,6 +74,8 @@ GDriveStrm._notify_additions(outcome: SyncOutcome) -> None
 | 整理历史接口导入失败/抛错 | 整体降级为「无媒体信息」，照常发送 |
 | 分组数 > 10 | 前 10 组各发一条，剩余合并成汇总 |
 | 单组集数 > 12 | 展示前 12 个并追加 `等 N 个` |
+| 组内有季度目录但无法识别集号 | 标题只保留季，如 `某剧 (2023) 第 3 季 已生成 STRM` |
+| 无季度目录（电影等） | 标题保持 `某电影 (2023) 已生成 STRM`，不追加集数 |
 | 渠道未勾选「插件」消息类型 | 宿主静默丢弃，插件日志仍显示已发送（宿主侧无回执） |
 | 新增项全部不在 `notify_source_prefixes` 内 | 不发消息，写 INFO 跳过日志 |
 | `post_message` 抛异常 | 记日志并继续发送其余卡片，同步状态不受影响 |
@@ -76,7 +83,7 @@ GDriveStrm._notify_additions(outcome: SyncOutcome) -> None
 ## 5. Good / Base / Bad Cases
 
 - Good：一次同步新增某剧 `Season 3` 的 12 集 →
-  一条卡片，标题 `某剧 (2023) 第 3 季 已生成 STRM`，带海报。
+  一条卡片，标题 `某剧 (2023) 第 3 季 第1-12集 已生成 STRM`，带海报。
 - Base：新增 3 部电影（无季度目录）→ 组内按目录分组，季度部分省略。
 - Bad：逐个文件发一条消息 → 一次全量同步可能发出上千条，必须分组。
 
@@ -84,7 +91,7 @@ GDriveStrm._notify_additions(outcome: SyncOutcome) -> None
 
 - `tests/v3/gdrivestrm/test_strm_notify.py`
   - 季度分组、无季度目录分组、集数解析与兜底编号；
-  - 有/无媒体信息时的标题与海报；集数截断；
+  - 有/无媒体信息时的标题与海报；标题集数描述（单集/连续区间/离散/混合/去重排序/无法识别兜底）；集数截断；
   - loader 注入、loader 抛错降级、超过上限的汇总、空输入；
   - 前缀解析规整、按路径段匹配、前缀过滤与全部未命中。
 - `tests/v3/gdrivestrm/test_gdrivestrm_runtime.py`

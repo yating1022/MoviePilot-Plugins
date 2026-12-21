@@ -747,6 +747,7 @@ def test_notify_sends_media_card_per_season(
     assert message["mtype"] == "插件"
     assert "已生成 STRM" in message["title"]
     assert "第 3 季" in message["title"]
+    assert "第1-2集" in message["title"]
     assert "共 2 个文件" in message["text"]
 
 

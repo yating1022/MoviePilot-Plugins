@@ -110,11 +110,83 @@ def test_build_notification_uses_media_info(notify_module: Any) -> None:
         title="某剧", year="2023", image="https://img/p.jpg", media_type="电视剧"
     )
     message = notify_module.build_notification(group, media)
-    assert message.title == "某剧 (2023) 第 2 季 已生成 STRM"
+    assert message.title == "某剧 (2023) 第 2 季 第1集 已生成 STRM"
     assert message.image == "https://img/p.jpg"
     assert "类型：电视剧" in message.text
     assert "集数：S02E01" in message.text
     assert "2.0KB" in message.text
+
+
+def test_build_notification_episode_range_in_title(notify_module: Any) -> None:
+    """连续多集在标题里折叠为区间。"""
+    additions = [
+        _addition(
+            notify_module,
+            f"/x/{episode}.strm",
+            f"/媒体库/某剧 (2023)/Season 3/某剧.S03E{episode:02d}.mkv",
+        )
+        for episode in [4, 1, 3, 2, 2]
+    ]
+    group = notify_module.group_additions(additions)[0]
+    message = notify_module.build_notification(group, None)
+    assert message.title == "某剧 (2023) 第 3 季 第1-4集 已生成 STRM"
+
+
+def test_build_notification_discrete_episodes_in_title(notify_module: Any) -> None:
+    """离散多集在标题里用顿号连接并升序展示。"""
+    additions = [
+        _addition(
+            notify_module,
+            f"/x/{episode}.strm",
+            f"/媒体库/某剧 (2023)/Season 2/某剧.S02E{episode:02d}.mkv",
+        )
+        for episode in [6, 1, 3]
+    ]
+    group = notify_module.group_additions(additions)[0]
+    message = notify_module.build_notification(group, None)
+    assert message.title == "某剧 (2023) 第 2 季 第1、3、6集 已生成 STRM"
+
+
+def test_build_notification_mixed_episode_ranges_in_title(notify_module: Any) -> None:
+    """连续区间与离散集号混合时，连续部分折叠为区间。"""
+    additions = [
+        _addition(
+            notify_module,
+            f"/x/{episode}.strm",
+            f"/媒体库/某剧 (2023)/Season 1/某剧.S01E{episode:02d}.mkv",
+        )
+        for episode in [1, 2, 4, 6, 7, 8]
+    ]
+    group = notify_module.group_additions(additions)[0]
+    message = notify_module.build_notification(group, None)
+    assert message.title == "某剧 (2023) 第 1 季 第1-2、4、6-8集 已生成 STRM"
+
+
+def test_build_notification_title_keeps_season_when_no_episode(
+    notify_module: Any,
+) -> None:
+    """有季度目录但无法识别集号时，标题退回只带季。"""
+    additions = [
+        _addition(notify_module, "/x/1.strm", "/媒体库/某剧 (2023)/Season 3/a.mkv"),
+        _addition(notify_module, "/x/2.strm", "/媒体库/某剧 (2023)/Season 3/b.mkv"),
+    ]
+    group = notify_module.group_additions(additions)[0]
+    message = notify_module.build_notification(group, None)
+    assert message.title == "某剧 (2023) 第 3 季 已生成 STRM"
+
+
+def test_build_notification_movie_title_unchanged(notify_module: Any) -> None:
+    """无季度目录时标题保持现状，不追加集数。"""
+    additions = [
+        _addition(
+            notify_module,
+            "/x/1.strm",
+            "/媒体库/电影/某电影 (2023)/某电影 (2023).mkv",
+        ),
+    ]
+    group = notify_module.group_additions(additions)[0]
+    message = notify_module.build_notification(group, None)
+    assert message.title == "某电影 (2023) 已生成 STRM"
 
 
 def test_build_notification_falls_back_to_dir_name(notify_module: Any) -> None:
