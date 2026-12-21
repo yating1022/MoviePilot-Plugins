@@ -244,7 +244,7 @@ class GDriveStrm(_PluginBase):
         "读取 Google Drive 目录树，把视频文件映射为本地 STRM，"
         "并下载 nfo/封面/字幕等元数据；支持目录树事件增量、定时同步与全量同步。"
     )
-    plugin_version = "1.3.1"
+    plugin_version = "1.3.2"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "gdrivestrm_"
