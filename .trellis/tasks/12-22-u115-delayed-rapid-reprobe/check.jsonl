@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/plugin-v3/index.md", "reason": "核对插件层宿主契约无冲突"}
+{"file": ".trellis/tasks/12-22-u115-delayed-rapid-reprobe/research/host-upload-cancel.md", "reason": "核对取消标记消费与竞态处理符合宿主行为"}
+{"file": ".trellis/spec/plugin-v3/plugin-database-and-config-sharing.md", "reason": "核对线程停止/取消与测试隔离要求"}
+{"file": ".trellis/spec/guides/git-workflow.md", "reason": "核对版本 bump 与验证命令"}

@@ -10,7 +10,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Type
 
 from fastapi import Body
 from sqlalchemy import (
@@ -47,6 +47,10 @@ ONCE_JOB_ID = "U115AutoUpload_Once"
 HOST_PROGRESS_DATA_KEY = "host_progress_state"
 # 持久化的宿主进度跟踪状态最多保留 7 天，避免插件数据无限增长
 HOST_PROGRESS_STATE_TTL_SECONDS = 7 * 24 * 60 * 60
+# 普通上传开始后，每隔 10 分钟补做一次秒传探测
+NORMAL_UPLOAD_RAPID_REPROBE_INTERVAL = 600.0
+# 普通上传期间补探测命中的记录方式前缀
+RAPID_RESCUE_METHOD_PREFIX = "rapid_rescue"
 
 _PluginDBBase = plugin_declarative_base()
 
@@ -191,6 +195,47 @@ def _get_115_api():
         return None
     logger.debug("【115自动上传】已取得宿主 115 适配器实例")
     return api
+
+
+def _request_transfer_stop(local_path: Path) -> bool:
+    """请求宿主取消该文件的传输任务；宿主不支持时返回 False。"""
+    try:
+        from app.runtime.stop import runtime_stop_state
+    except Exception as err:
+        logger.warn(f"【115秒传】宿主未提供传输取消接口，无法取消普通上传：{err}")
+        return False
+    stop_transfer = getattr(runtime_stop_state, "stop_transfer", None)
+    if not callable(stop_transfer):
+        logger.warn("【115秒传】宿主传输取消接口已变化，无法取消普通上传")
+        return False
+    try:
+        stop_transfer(local_path.as_posix())
+        return True
+    except Exception:
+        logger.exception("【115秒传】请求取消普通上传失败")
+        return False
+
+
+def _clear_transfer_stop(local_path: Path) -> None:
+    """消费并清理可能残留的传输取消标记，避免影响同路径后续上传。"""
+    try:
+        from app.runtime.stop import runtime_stop_state
+        consume = getattr(runtime_stop_state, "consume_transfer_stop", None)
+        if callable(consume):
+            consume(local_path.as_posix())
+    except Exception:
+        logger.debug("【115秒传】清理传输取消标记失败", exc_info=True)
+
+
+class RapidUploadResult(NamedTuple):
+    """一次上传流程的结果：文件项、方式、探测次数和普通上传耗时。"""
+
+    item: Optional[FileItem]
+    method: str
+    rapid_attempt: int
+    rescue_attempt: int = 0
+    normal_elapsed: float = 0.0
+    stop_requested: bool = True
 
 
 def probe_rapid_upload_once(
@@ -345,11 +390,17 @@ def rapid_upload_with_retry(
     hash_cache: Optional[Dict[str, Dict[str, Any]]] = None,
     progress_state: Optional[Dict[str, Any]] = None,
     folder_resolver: Optional[Callable[[], Optional[FileItem]]] = None,
-) -> Tuple[Optional[FileItem], str, int]:
+    reprobe_interval: float = NORMAL_UPLOAD_RAPID_REPROBE_INTERVAL,
+    stop_event: Optional[threading.Event] = None,
+    stop_requester: Callable[[Path], bool] = _request_transfer_stop,
+) -> RapidUploadResult:
     """
     先探测 retry_times 次秒传，全部未命中后再调用宿主普通上传。
 
-    :return: (上传后的文件项或 None, 方式 rapid/normal/failed, 秒传命中时的探测次数)
+    普通上传期间从普通上传开始计时，每隔 reprobe_interval 秒补做一次秒传探测，
+    命中后请求取消普通上传并以秒传结果为准。
+
+    :return: RapidUploadResult（方式 rapid/normal/failed/rapid_rescue）
     """
     stat = local_path.stat()
     cache_key = str(local_path)
@@ -407,7 +458,7 @@ def rapid_upload_with_retry(
             logger.info(
                 f"【115秒传】第 {attempt}/{retry_times} 次探测命中：{item.path}"
             )
-            return item, "rapid", attempt
+            return RapidUploadResult(item, "rapid", attempt)
 
         logger.info(
             f"【115秒传】第 {attempt}/{retry_times} 次未命中："
@@ -426,15 +477,168 @@ def rapid_upload_with_retry(
         resolved = folder_resolver()
         if resolved is not None:
             target_dir = resolved
+    normal_started = time.monotonic()
     if progress_state is not None:
         progress_state["phase"] = "uploading"
-        progress_state["normal_started"] = time.monotonic()
-    uploaded = api.upload(target_dir, local_path, new_name)
-    if uploaded:
-        logger.info(f"【115秒传】宿主普通上传返回：{uploaded.path}")
-        return uploaded, "normal", 0
-    logger.error("【115秒传】宿主普通上传失败")
-    return None, "failed", 0
+        progress_state["normal_started"] = normal_started
+
+    allow_reprobe = retry_times > 0 and reprobe_interval > 0
+    if not allow_reprobe:
+        uploaded = api.upload(target_dir, local_path, new_name)
+        normal_elapsed = time.monotonic() - normal_started
+        if uploaded:
+            logger.info(f"【115秒传】宿主普通上传返回：{uploaded.path}")
+            return RapidUploadResult(uploaded, "normal", 0, 0, normal_elapsed)
+        logger.error("【115秒传】宿主普通上传失败")
+        return RapidUploadResult(None, "failed", 0, 0, normal_elapsed)
+
+    done = threading.Event()
+    outcome: Dict[str, Any] = {"item": None, "error": None}
+
+    def _normal_upload_worker() -> None:
+        """在工作线程中执行宿主普通上传，便于主流程定时补探测。"""
+        try:
+            outcome["item"] = api.upload(target_dir, local_path, new_name)
+        except BaseException as err:  # noqa: BLE001 - 异常原样交回调用线程
+            outcome["error"] = err
+        finally:
+            done.set()
+
+    worker = threading.Thread(
+        target=_normal_upload_worker,
+        name="U115AutoUpload-normal-upload",
+        daemon=True,
+    )
+    worker.start()
+
+    next_probe = normal_started + reprobe_interval
+    probe_attempt = 0
+    rescue_item: Optional[FileItem] = None
+    rescue_probe_attempt = 0
+
+    while not done.is_set():
+        if stop_event is not None and stop_event.is_set():
+            logger.info("【115秒传】插件正在停止，不再补探测秒传，等待普通上传结束")
+            break
+        remaining = next_probe - time.monotonic()
+        if remaining > 0:
+            done.wait(timeout=remaining)
+            continue
+        if done.is_set():
+            break
+
+        probe_attempt += 1
+        diagnostics = {}
+        try:
+            item = probe_rapid_upload_once(
+                api,
+                target_dir,
+                local_path,
+                new_name,
+                file_sha1=file_sha1,
+                file_preid=file_preid,
+                diagnostics=diagnostics,
+                folder_resolver=folder_resolver,
+            )
+        except Exception:
+            logger.exception(
+                f"【115秒传】普通上传期间第 {probe_attempt} 次补探测异常"
+            )
+            item = None
+            diagnostics.setdefault("reason", "exception")
+        next_probe += reprobe_interval
+        elapsed_minutes = (time.monotonic() - normal_started) / 60.0
+        if item is None:
+            logger.info(
+                f"【115秒传】普通上传已进行 {elapsed_minutes:.1f} 分钟，"
+                f"第 {probe_attempt} 次补探测未命中："
+                f"reason={diagnostics.get('reason', 'unknown')} "
+                f"code={diagnostics.get('code')} "
+                f"status={diagnostics.get('status')}"
+            )
+            continue
+
+        rescue_item = item
+        rescue_probe_attempt = probe_attempt
+        logger.info(
+            f"【115秒传】普通上传已进行 {elapsed_minutes:.1f} 分钟，"
+            f"第 {probe_attempt} 次补探测命中：{item.path}，请求取消普通上传"
+        )
+        break
+
+    if rescue_item is None:
+        if not done.is_set():
+            done.wait()
+        normal_elapsed = time.monotonic() - normal_started
+        error = outcome.get("error")
+        if error is not None:
+            raise error
+        uploaded = outcome.get("item")
+        if uploaded:
+            logger.info(f"【115秒传】宿主普通上传返回：{uploaded.path}")
+            return RapidUploadResult(uploaded, "normal", 0, 0, normal_elapsed)
+        logger.error("【115秒传】宿主普通上传失败")
+        return RapidUploadResult(None, "failed", 0, 0, normal_elapsed)
+
+    try:
+        stop_requested = bool(stop_requester(local_path))
+    except Exception:
+        logger.exception("【115秒传】请求取消普通上传异常")
+        stop_requested = False
+    if not stop_requested:
+        logger.warn(
+            "【115秒传】补探测已命中，但当前宿主不支持取消普通上传，"
+            "等待普通上传结束后以秒传结果为准"
+        )
+        done.wait()
+        normal_elapsed = time.monotonic() - normal_started
+        if outcome.get("item") is not None:
+            logger.info("【115秒传】普通上传先完成，仍以补探测秒传结果为准")
+        elif outcome.get("error") is not None:
+            logger.warn(
+                f"【115秒传】普通上传异常结束：{outcome.get('error')}，"
+                f"仍以补探测秒传结果为准"
+            )
+        return RapidUploadResult(
+            rescue_item,
+            "rapid_rescue",
+            0,
+            rescue_probe_attempt,
+            normal_elapsed,
+            False,
+        )
+
+    wait_started = time.monotonic()
+    last_wait_log = wait_started
+    while not done.wait(timeout=5):
+        now = time.monotonic()
+        if now - last_wait_log >= 60:
+            logger.info(
+                f"【115秒传】已请求取消普通上传，等待分片边界生效"
+                f"（已等待 {now - wait_started:.0f}s）"
+            )
+            last_wait_log = now
+    _clear_transfer_stop(local_path)
+    normal_elapsed = time.monotonic() - normal_started
+    if outcome.get("item") is not None:
+        logger.info("【115秒传】普通上传在取消生效前已完成，仍以补探测秒传结果为准")
+    elif outcome.get("error") is not None:
+        logger.warn(
+            f"【115秒传】普通上传在取消过程中异常结束：{outcome.get('error')}，"
+            f"仍以补探测秒传结果为准"
+        )
+    else:
+        logger.info(
+            f"【115秒传】普通上传已取消（普通上传持续 {normal_elapsed:.1f}s），"
+            f"以补探测秒传结果为准：{rescue_item.path}"
+        )
+    return RapidUploadResult(
+        rescue_item,
+        "rapid_rescue",
+        0,
+        rescue_probe_attempt,
+        normal_elapsed,
+    )
 
 
 class _WatchdogHandler(FileSystemEventHandler):
@@ -471,7 +675,7 @@ class U115AutoUpload(_PluginBase):
 
     plugin_name = "115 目录秒传上传"
     plugin_desc = "实时监控本地目录，新文件先探测 115 秒传，重试 x 次后回退普通上传。"
-    plugin_version = "1.3.3"
+    plugin_version = "1.3.4"
     plugin_label = "网盘"
     plugin_author = "yating1022"
     plugin_config_prefix = "u115autoupload_"
@@ -1517,7 +1721,7 @@ class U115AutoUpload(_PluginBase):
                     target_item = self.__resolve_folder(api, remote_dir)
                     if target_item is None:
                         raise RuntimeError(f"无法获取/创建 115 目录：{remote_dir}")
-                    uploaded, method, rapid_attempt = rapid_upload_with_retry(
+                    upload_result = rapid_upload_with_retry(
                         api,
                         target_item,
                         local_path,
@@ -1529,6 +1733,7 @@ class U115AutoUpload(_PluginBase):
                         folder_resolver=lambda: self.__resolve_folder(
                             api, remote_dir
                         ),
+                        stop_event=self._stop_event,
                     )
             except Exception as err:
                 logger.exception(f"【115自动上传】上传 {local_path} 失败")
@@ -1554,6 +1759,9 @@ class U115AutoUpload(_PluginBase):
                 self.__release_host_progress(local_path)
             self.__end_progress(key, progress_stop, progress_thread)
 
+            uploaded = upload_result.item
+            method = upload_result.method
+            rapid_attempt = upload_result.rapid_attempt
             if not uploaded:
                 logger.error(f"【115自动上传】上传 {local_path} 失败，等待下次重试")
                 self.__save_record(
@@ -1571,9 +1779,18 @@ class U115AutoUpload(_PluginBase):
                     self.__notify_failure(local_path, "秒传和普通上传均未成功")
                 return "failed"
 
-            stored_method = (
-                f"rapid:{rapid_attempt}" if method == "rapid" else method
-            )
+            if method == "rapid_rescue":
+                rescue_minutes = max(
+                    1, int(round(upload_result.normal_elapsed / 60.0))
+                )
+                stored_method = (
+                    f"{RAPID_RESCUE_METHOD_PREFIX}:{rescue_minutes}:"
+                    f"{upload_result.rescue_attempt}"
+                )
+            elif method == "rapid":
+                stored_method = f"rapid:{rapid_attempt}"
+            else:
+                stored_method = method
             self.__save_record(
                 local_path=key,
                 watch_dir=str(watch_dir),
@@ -1598,6 +1815,9 @@ class U115AutoUpload(_PluginBase):
                 stored_method,
                 rapid_attempt,
                 elapsed,
+                rescue_attempt=upload_result.rescue_attempt,
+                normal_elapsed=upload_result.normal_elapsed,
+                stop_requested=upload_result.stop_requested,
             )
 
             if self._delete_after_upload:
@@ -1955,12 +2175,37 @@ class U115AutoUpload(_PluginBase):
         method: str,
         rapid_attempt: int,
         elapsed: float,
+        *,
+        rescue_attempt: int = 0,
+        normal_elapsed: float = 0.0,
+        stop_requested: bool = True,
     ) -> None:
         """通过主程序通知发送上传成功消息。"""
         if not self._notify:
             return
         try:
-            if method.startswith("rapid:"):
+            reason_line = ""
+            if method.startswith(f"{RAPID_RESCUE_METHOD_PREFIX}:"):
+                parts = method.split(":")
+                try:
+                    minutes = int(parts[1])
+                except (IndexError, ValueError):
+                    minutes = max(1, int(round(normal_elapsed / 60.0)))
+                method_text = f"秒传（普通上传第 {minutes} 分钟补探测命中）"
+                if stop_requested:
+                    reason_line = (
+                        f"原因：普通上传进行到第 {minutes} 分钟时"
+                        f"第 {rescue_attempt} 次补探测命中，已取消普通上传任务，"
+                        f"并以秒传结果完成上传\n"
+                    )
+                else:
+                    reason_line = (
+                        f"原因：普通上传进行到第 {minutes} 分钟时"
+                        f"第 {rescue_attempt} 次补探测命中，"
+                        f"但当前宿主不支持取消普通上传，"
+                        f"已等待普通上传结束并以秒传结果为准\n"
+                    )
+            elif method.startswith("rapid:"):
                 method_text = f"秒传（第 {rapid_attempt} 次探测命中）"
             elif method == "normal":
                 method_text = (
@@ -1973,6 +2218,7 @@ class U115AutoUpload(_PluginBase):
                 f"本地：{local_path}\n"
                 f"远端：{uploaded.path}\n"
                 f"方式：{method_text}\n"
+                f"{reason_line}"
                 f"大小：{_format_size(size)}\n"
                 f"耗时：{elapsed:.1f}s"
             )
@@ -2646,11 +2892,16 @@ class U115AutoUpload(_PluginBase):
     def __method_text(method: Any) -> str:
         """把上传方式标识转换成中文。"""
         value = str(method or "")
+        if value.startswith(f"{RAPID_RESCUE_METHOD_PREFIX}:"):
+            parts = value.split(":")
+            minutes = parts[1] if len(parts) > 1 else "?"
+            return f"秒传（普通上传第{minutes}分钟补探测命中）"
         if value.startswith("rapid:"):
             attempt = value.split(":", 1)[1]
             return f"秒传（第{attempt}次）"
         return {
             "rapid": "秒传",
+            RAPID_RESCUE_METHOD_PREFIX: "秒传（普通上传期间补探测命中）",
             "normal": "普通上传",
             "legacy": "旧版记录",
         }.get(value, "-")
